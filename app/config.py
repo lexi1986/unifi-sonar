@@ -6,13 +6,14 @@ config.json wordt door de setup-wizard geschreven en is alleen leesbaar voor de 
 from __future__ import annotations
 
 import json
+import re
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 CONFIG_KEYS = ("mode", "controller_url", "site", "api_key", "username", "password", "verify_tls",
                "allowed_hosts", "notify", "home_country", "mqtt", "language", "advisories", "auth", "backup_daily",
-               "backup_keys", "tls_pin", "vulnscan", "adguard")
+               "backup_keys", "tls_pin", "vulnscan", "adguard", "sites")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -91,7 +92,12 @@ class Settings:
     vulnscan: dict = field(default_factory=dict)        # outside (Shodan) en nightly (poortcheck 's nachts); beide uit tot je ze aanzet
     adguard: dict = field(default_factory=dict)         # AdGuard Home: instances, personal, watch; zie adguard.py
     backup_keys: dict = field(default_factory=dict)   # openbare sleutel en de ingepakte privésleutel
+    sites: list = field(default_factory=list)         # extra sites op dezelfde controller: [{"name": .., "label": ..}]
     thresholds: Thresholds = field(default_factory=Thresholds)
+
+    # Eén site, tenzij er extra sites zijn ingesteld: dan krijgt elke site een eigen SiteSettings (zie onderaan).
+    primary = True       # de site waar Sonar zelf in staat (de 'site' hierboven)
+    site_label = ""      # naam van de site voor in meldingen; leeg zolang er maar één site is
 
     @property
     def configured(self) -> bool:
@@ -153,3 +159,46 @@ class Settings:
             language=_env("LANGUAGE").lower()[:2],
             thresholds=Thresholds.from_env(),
         )
+
+
+def site_slug(name: str) -> str:
+    """Sitenaam als veilig stukje bestandsnaam (UniFi gebruikt korte codes als 'default' of 'x7k2m9ab')."""
+    return re.sub(r"[^a-z0-9_-]", "_", (name or "").lower())[:40] or "site"
+
+
+class SiteSettings:
+    """De instellingen zoals één site ze ziet. Alles komt uit de gedeelde Settings (drempels, meldingen, taal), behalve
+    de site zelf en zijn database. Wat alleen kan op het netwerk waar Sonar zelf in staat (DNS-filter, poortcheck,
+    Home Assistant, backups van de controller) staat voor de andere sites uit."""
+
+    _OWN = ("_base", "site", "primary", "site_label")
+    _LOCAL_ONLY = {"adguard": dict, "vulnscan": dict, "mqtt": dict, "backup_daily": bool}
+
+    def __init__(self, base: Settings, name: str, label: str = "", primary: bool = True) -> None:
+        object.__setattr__(self, "_base", base)
+        object.__setattr__(self, "site", name)
+        object.__setattr__(self, "primary", primary)
+        object.__setattr__(self, "site_label", label)
+
+    def __getattr__(self, key):
+        if key in self._LOCAL_ONLY and not self.primary:
+            return self._LOCAL_ONLY[key]()
+        return getattr(self._base, key)
+
+    def __setattr__(self, key, value) -> None:
+        if key in self._OWN:
+            object.__setattr__(self, key, value)
+        else:
+            setattr(self._base, key, value)
+
+    @property
+    def database(self) -> str:
+        base = self._base.database
+        if self.primary:
+            return base
+        p = Path(base)
+        return str(p.with_name(f"{p.stem}-{site_slug(self.site)}{p.suffix}"))
+
+    @property
+    def mock_seed_hours(self) -> int:
+        return self._base.mock_seed_hours if self.primary else min(1, self._base.mock_seed_hours)

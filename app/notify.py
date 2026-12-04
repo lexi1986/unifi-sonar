@@ -14,7 +14,7 @@ import asyncio
 import logging
 import secrets
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -62,6 +62,7 @@ class Notifier:
         self.db = db
         self.http = http or httpx.AsyncClient(timeout=10, follow_redirects=True)
         self.status: dict[str, dict] = {}        # per kanaal: laatste succes/fout (voor de instellingenpagina)
+        self.controller_down_elsewhere = lambda: False    # bij meerdere sites: is de hoofdsite ook onbereikbaar?
         self._down_since: float | None = None
         self._down_sent = False
 
@@ -116,6 +117,9 @@ class Notifier:
         raise RuntimeError(str(last))
 
     async def _safe_send(self, ch: dict, msg: dict) -> bool:
+        label = getattr(self.s, "site_label", "")
+        if label and msg.get("title") and not msg["title"].startswith(f"[{label}] "):
+            msg = {**msg, "title": f"[{label}] {msg['title']}"}     # bij meerdere sites: zeggen over welke het gaat
         try:
             await self.send(ch, msg)
             return True
@@ -126,7 +130,8 @@ class Notifier:
     # ------------------------------------------------------------------ berichten
     def _link(self, path: str = "") -> str:
         base = (config(self.s).get("base_url") or "").rstrip("/")
-        return f"{base}/#/{path}" if base else ""
+        site = f"?site={quote(self.s.site)}" if getattr(self.s, "site_label", "") else ""   # bij meerdere sites: de goede openen
+        return f"{base}/{site}#/{path}" if base else ""
 
     def _issue_msg(self, i: dict, event: str) -> dict:
         i = i18n.issue(i)
@@ -254,6 +259,8 @@ class Notifier:
             self._down_since = ts
         if self._down_sent or ts - self._down_since < CONTROLLER_DOWN_AFTER:
             return
+        if not internal and self.controller_down_elsewhere():
+            return      # de hele controller ligt eruit: dat meldt de hoofdsite al, niet elke site nog eens
         self._down_sent = True
         await self._broadcast(config(self.s), {
             "event": "controller_down", "severity": "critical",

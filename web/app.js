@@ -113,6 +113,28 @@
   }
   const scoreLabel = (s) => (s >= 85 ? [L("Goed", "Good"), "ok"] : s >= 60 ? [L("Aandacht nodig", "Needs attention"), "warning"] : [L("Slecht", "Poor"), "critical"]);
 
+  // ---- meerdere sites: elk tabblad houdt zijn eigen site vast en stuurt die bij elke aanroep mee
+  const site = {
+    key: "sonar.site",
+    get() { try { return sessionStorage.getItem(this.key) ?? localStorage.getItem(this.key) ?? ""; } catch { return ""; } },
+    set(v) { try { sessionStorage.setItem(this.key, v); v ? localStorage.setItem(this.key, v) : localStorage.removeItem(this.key); } catch { /* geen opslag */ } },
+    init() {   // een link uit een melding (?site=…) opent die site; daarna staat hij vast voor dit tabblad
+      const q = new URLSearchParams(location.search).get("site");
+      if (q != null) history.replaceState(null, "", location.pathname + location.hash);
+      this.set(q ?? this.get());
+    },
+    switchTo(v) { this.set(v); location.reload(); },   // herladen: zo komt er nooit een antwoord van de vorige site in beeld
+  };
+  site.init();
+  const rawFetch = window.fetch.bind(window);
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url, cur = site.get();
+    if (!cur || !url.startsWith("/api/")) return rawFetch(input, init);
+    const r = await rawFetch(input, { ...init, headers: { ...(init.headers || {}), "X-Sonar-Site": cur } });
+    if (r.status === 400 && (await r.clone().json().catch(() => ({}))).detail === "unknown_site") site.switchTo("");   // site is weggehaald
+    return r;
+  };
+
   async function api(path) {
     const r = await fetch(path, { cache: "no-store" });
     if (r.status === 401) throw needLogin();
@@ -238,12 +260,31 @@
   const cliByMac = () => Object.fromEntries((state.snap?.clients || []).map((c) => [c.mac, c]));
   const devName = (mac) => devByMac()[mac]?.name || mac || "–";
 
+  // ------------------------------------------------------------------ sites
+  const sites = { list: null, at: 0, manual: [] };
+  async function renderSiteSwitch(status) {
+    const sel = $("#site-select"), multi = !!status.site?.multi;
+    document.body.classList.toggle("site-secondary", multi && status.site.primary === false);
+    sel.hidden = !multi;
+    $(".brand-name").hidden = multi;
+    if (!multi) return;
+    if (!sites.list || Date.now() - sites.at > 60000) {
+      try { sites.list = (await api("/api/sites")).sites; sites.at = Date.now(); } catch (e) { return; }
+    }
+    const open = (x) => x.issues.critical + x.issues.warning;
+    const html = sites.list.map((x) => `<option value="${esc(x.name)}" ${x.name === status.site.name ? "selected" : ""}>${esc(x.label)}${open(x) ? ` (${open(x)})` : ""}${x.last_error ? " ⚠" : ""}</option>`).join("");
+    if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+    sel.title = L("Kies de site die je wilt bekijken. Tussen haakjes: open meldingen.", "Pick the site to view. In brackets: open issues.");
+    sel.onchange = () => site.switchTo(sel.value === sites.list.find((x) => x.primary)?.name ? "" : sel.value);
+  }
+
   // ------------------------------------------------------------------ data
   async function refresh() {
     if ($("#view").dataset.mounted === "login") return;
     try {
       const status = await api("/api/status");
       state.status = status;
+      renderSiteSwitch(status);
       if (status.setup_required) { if ($("#view").dataset.mounted !== "wizard") showWizard(); return; }
       if ($("#view").dataset.mounted === "wizard") return;   // wizard open voor een wijziging: niet overschrijven
       document.body.classList.remove("setup");
@@ -328,6 +369,13 @@
     }
   }
   const UPDATERS = {};
+  // Een site zonder UniFi-gateway (een eigen router of firewall, met alleen switches en AP's in UniFi): UniFi meet daar
+  // geen internet, verbruik, verbindingen of blokkades. Dan leggen we dat uit in plaats van lege schermen te tonen.
+  const noGw = () => state.snap?.has_gateway === false;
+  const noGwPage = (name, title, what) => mount(name, `<div class="page-head"><div><h1>${title}</h1></div></div>
+    <div class="card empty">${icon("router")}<div>${L("Deze site heeft geen UniFi-gateway", "This site has no UniFi gateway")}</div>
+      <div class="muted" style="font-size:13px;margin:4px auto 0;max-width:560px;text-align:center">${what} ${L("De router of firewall op deze site is niet van UniFi, dus UniFi ziet het internetverkeer niet. Apparaten, wifi, clients, kanalen en meldingen werken hier gewoon.", "The router or firewall on this site is not UniFi, so UniFi doesn't see the internet traffic. Devices, Wi-Fi, clients, channels and issues work here as usual.")}</div></div>`);
+
   function mount(name, html) {
     const v = $("#view");
     v.dataset.mounted = name;
@@ -743,8 +791,10 @@
         <div class="sub"><span>${types.gateway} gateway</span><span>${types.switch} switches</span><span>${types.ap} ${L("AP's", "APs")}</span></div></div>
       <div class="card compact kpi clickable" data-go="clients" tabindex="0" role="link"><div class="label">${icon("users")}Clients</div><div class="value">${s.clients.length}</div>
         <div class="sub"><span>${icon("wifi")} ${wifi} wifi</span><span>${icon("cable")} ${s.clients.length - wifi} ${L("bedraad", "wired")}</span></div></div>
-      <div class="card compact kpi clickable" data-go="internet" tabindex="0" role="link"><div class="label">${icon("globe")}Internet</div><div class="value">${s.wan.latency_ms == null ? "–" : nf(s.wan.latency_ms)}<small>ms</small></div>
-        <div class="sub">${s.wan.up === false ? badge("critical", "Offline", "octagon") : badge("ok", "Online", "check")}<span>${L("verlies", "loss")} ${nf(s.wan.loss_pct, 1)}%</span></div></div>`;
+      ${noGw() ? `<div class="card compact kpi"><div class="label">${icon("globe")}Internet</div><div class="value">–</div>
+        <div class="sub">${badge("info", L("eigen router", "own router"))}<span>${L("geen UniFi-gateway", "no UniFi gateway")}</span></div></div>`
+      : `<div class="card compact kpi clickable" data-go="internet" tabindex="0" role="link"><div class="label">${icon("globe")}Internet</div><div class="value">${s.wan.latency_ms == null ? "–" : nf(s.wan.latency_ms)}<small>ms</small></div>
+        <div class="sub">${s.wan.up === false ? badge("critical", "Offline", "octagon") : badge("ok", "Online", "check")}<span>${L("verlies", "loss")} ${nf(s.wan.loss_pct, 1)}%</span></div></div>`}`;
     $("#ov-kpis").querySelectorAll("[data-go]").forEach((n) => {
       const go = () => (location.hash = "#/" + n.dataset.go);
       n.onclick = go; n.onkeydown = (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), go());
@@ -1214,6 +1264,7 @@
   const mbTxt = (v) => (v == null ? "–" : nf(v, v < 10 ? 1 : 0));
   const dateTxt = (t, withTime) => new Date(t * 1000).toLocaleString(LOC, withTime ? { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short" });
   function mountInternet() {
+    if (noGw()) return noGwPage("internet", "Internet", L("Snelheid, live verkeer, storingen en verbruik komen van de gateway.", "Speed, live traffic, outages and usage come from the gateway."));
     mount("internet", `
       <div class="page-head"><div><h1>Internet</h1><p class="subtitle" id="net-sub">${L("Live verkeer en de snelheid van je verbinding.", "Live traffic and the speed of your connection.")}</p></div>
         <div class="seg" role="group" aria-label="${L("Periode", "Period")}" id="net-range">${[[6, L("6 u", "6 h")], [24, L("24 u", "24 h")], [168, "7 d"]].map(([h, l]) => `<button data-h="${h}" aria-pressed="${net.hours === h}">${l}</button>`).join("")}</div></div>
@@ -1266,7 +1317,7 @@
     }).catch(() => {});
     liveLoop();
   }
-  UPDATERS.internet = () => loadInternet();
+  UPDATERS.internet = () => { if (!noGw()) loadInternet(); };
   async function loadInternet() {
     let d;
     try { d = await api(`/api/internet?hours=${net.hours}`); } catch (e) { return; }
@@ -1561,7 +1612,7 @@
     const clients = s.clients.filter((c) => c.connected !== false).length;
     const tile = (ic, l, v, sub) => `<div class="card ks-tile"><div class="label">${icon(ic)}${l}</div><div class="ks-val">${v}</div><div class="sub">${sub}</div></div>`;
     $("#k-tiles").innerHTML =
-      tile("globe", "Internet", s.wan.up === false ? L("Offline", "Offline") : `${s.wan.latency_ms == null ? "–" : nf(s.wan.latency_ms)}<small>ms</small>`, s.wan.up === false ? L("geen verbinding", "no connection") : L("online", "online")) +
+      tile("globe", "Internet", noGw() ? "–" : s.wan.up === false ? L("Offline", "Offline") : `${s.wan.latency_ms == null ? "–" : nf(s.wan.latency_ms)}<small>ms</small>`, noGw() ? L("eigen router", "own router") : s.wan.up === false ? L("geen verbinding", "no connection") : L("online", "online")) +
       tile("activity", L("Verkeer nu", "Traffic now"), `${mbTxt(mb(s.wan.rx_bps))}<small>Mbit/s</small>`, `${L("omhoog", "up")} ${mbTxt(mb(s.wan.tx_bps))} Mbit/s`) +
       tile("laptop", "Clients", nf(clients), `${nf(s.clients.filter((c) => c.connected !== false && !c.wired).length)} wifi`) +
       tile("router", L("Apparaten", "Devices"), `${nf(online)}<small>/ ${nf(s.devices.length)}</small>`, L("online", "online"));
@@ -1612,6 +1663,7 @@
       ${jumpBar("beveiliging", [["#sec-kpis", L("Blokkades", "Blocks"), 1], ["#sec-seg-card", L("Netwerkscheiding", "Segmentation")], ["#sec-checks", L("Bevindingen", "Findings")],
         ["#h-dns", "DNS"], ["#h-vuln", L("Kwetsbaarheden", "Vulnerabilities")], ["#sec-adv", L("Adviezen", "Advisories")], ["#sec-expo", L("Open poorten", "Open ports")], ["#sec-table", L("Alle blokkades", "All blocks")]])}
       <div id="sec-banner"></div>
+      ${noGw() ? `<div class="banner">${icon("info")}<span>${L("Deze site heeft geen UniFi-gateway: een eigen router of firewall doet daar het werk. Blokkades (IPS), open poorten en de scheiding tussen netwerken ziet UniFi dan niet, dus die blijven hier leeg. Beveiligingsadviezen voor je AP's en switches zie je wel.", "This site has no UniFi gateway: your own router or firewall does that work. UniFi then doesn't see blocks (IPS), open ports or the separation between networks, so those stay empty here. Security advisories for your APs and switches are still shown.")}</span></div>` : ""}
       <section class="grid kpis" id="sec-kpis" style="grid-template-columns:repeat(4,minmax(0,1fr))"></section>
       <section class="grid cols-2" style="margin-bottom:16px">
         <div class="card"><div class="card-head"><h2 style="margin:0">${L("Meest geraakte regels", "Most hit rules")}</h2></div><div class="rank" id="sec-sigs"></div></div>
@@ -1620,7 +1672,7 @@
       <section class="card" style="margin-bottom:16px" id="sec-seg-card"><div class="card-head"><h2 style="margin:0">${L("Netwerkscheiding", "Network segmentation")}</h2><span class="muted" id="sec-seg-sub"></span></div>
         <div class="seg-nets" id="sec-seg-nets"></div><div id="sec-seg-matrix"></div><div id="sec-seg-issues"></div></section>
       <section class="card" style="margin-bottom:16px"><div class="card-head"><h2 style="margin:0">${L("Firewall, DNS en adviezen", "Firewall, DNS and advisories")}</h2><span class="muted" id="sec-checks-sub"></span></div><div class="issue-list" id="sec-checks"></div></section>
-      <section class="card" style="margin-bottom:16px" id="h-dns"><div class="card-head"><h2 style="margin:0" id="h-dns-title">${L("DNS-filter", "DNS filter")}</h2><span class="muted" id="sec-dns-sub"></span></div><div id="sec-dns"></div></section>
+      <section class="card" style="margin-bottom:16px" id="h-dns" data-local><div class="card-head"><h2 style="margin:0" id="h-dns-title">${L("DNS-filter", "DNS filter")}</h2><span class="muted" id="sec-dns-sub"></span></div><div id="sec-dns"></div></section>
       <section class="card" style="margin-bottom:16px" id="h-vuln"><div class="card-head"><h2 style="margin:0">${L("Kwetsbaarheden", "Vulnerabilities")}</h2><span class="muted" id="sec-vuln-sub"></span></div><div id="sec-vuln"></div></section>
       <section class="card" style="margin-bottom:16px"><div class="card-head"><h2 style="margin:0">${L("Beveiligingsadviezen van Ubiquiti", "Ubiquiti security advisories")}</h2><span class="muted" id="sec-adv-sub"></span></div><div id="sec-adv"></div></section>
       <section class="card" style="margin-bottom:16px"><div class="card-head"><h2 style="margin:0">${L("Open naar internet", "Open to the internet")}</h2><span class="muted" id="sec-expo-sub"></span></div><div id="sec-expo"></div></section>
@@ -1759,14 +1811,15 @@
       ${d.hosts.length ? `<h3>${L("Open diensten", "Open services")}</h3><div>${d.hosts.map(vulnHost).join("")}</div>
         <p class="help" style="margin:8px 0 0">${L("Open betekent dat de poort antwoord geeft. Of er een wachtwoord op zit, controleert Sonar bewust niet.", "Open means the port answers. Sonar deliberately does not check whether it has a password.")}</p>` : ""}
       ${p.error && !d.running ? `<div class="banner err" style="margin-top:12px">${L("De poortcheck ging mis", "The port check failed")}: ${esc(p.error)}</div>` : ""}
-      <h3>${L("Poortcheck", "Port check")}</h3>
+      <div data-local><h3>${L("Poortcheck", "Port check")}</h3>
       ${d.running ? `<p class="help" style="margin:0" role="status">${L("Bezig", "Running")}${d.running.total ? `: ${nf(d.running.done)} / ${nf(d.running.total)}` : "…"}</p>`
         : `<p class="help" style="margin:0">${L(`Controleert ${d.plan.targets} apparaten op ${d.plan.ports} beheerpoorten, in ongeveer ${d.plan.minutes} min. Sonar maakt alleen verbinding en sluit meteen weer: geen wachtwoorden en geen exploits.${notSeen ? ` ${notSeen} apparaten slaan we over: ${sk.iot} slimme apparaten, ${sk.guest} gasten en ${sk.unknown + sk.limit} overig.` : ""} De controle komt vanaf het netwerk van Sonar, dus ze zegt niets over wat je slimme apparaten kunnen bereiken.`,
             `Checks ${d.plan.targets} devices on ${d.plan.ports} admin ports, in about ${d.plan.minutes} min. Sonar only connects and closes right away: no passwords and no exploits.${notSeen ? ` ${notSeen} devices are skipped: ${sk.iot} smart devices, ${sk.guest} guests and ${sk.unknown + sk.limit} other.` : ""} The check runs from Sonar's network, so it says nothing about what your smart devices can reach.`)}${p.ran ? ` ${L("Laatst", "Last run")}: ${stamp(p.ran)}.` : ""}</p>
            <div class="wiz-actions"><button type="button" class="btn" id="vuln-run" ${d.plan.targets ? "" : "disabled"}>${p.ran ? L("Opnieuw controleren", "Check again") : L("Poorten controleren", "Check ports")}</button></div>`}
       <label class="check"><input type="checkbox" id="vuln-nightly" ${d.options.nightly ? "checked" : ""}> ${L("Elke nacht tussen 3 en 5 uur herhalen", "Repeat every night between 3 and 5 am")}</label>
       <label class="check" style="margin-top:8px"><input type="checkbox" id="vuln-outside" ${d.options.outside ? "checked" : ""}> ${L("Mijn publieke adres dagelijks opzoeken bij Shodan InternetDB (je adres gaat dan naar Shodan)", "Look up my public address daily at Shodan InternetDB (your address is then sent to Shodan)")}</label>
-      ${vulnPublic(d.public || {}, d.options.public_ip || "")}`;
+      ${vulnPublic(d.public || {}, d.options.public_ip || "")}</div>
+      <p class="help" data-secondary style="margin:12px 0 0">${L("De poortcheck en de opzoeking bij Shodan draaien alleen op de hoofdsite, de site waar Sonar zelf in staat.", "The port check and the Shodan lookup only run on the main site, the site Sonar itself is in.")}</p>`;
     hydrateIcons(el);
   }
   function vulnPublic(pub, manual) {
@@ -2366,20 +2419,23 @@
   // ------------------------------------------------------------------ instellingen
   function mountSettings() {
     mount("instellingen", `<div class="page-head"><div><h1>${L("Instellingen", "Settings")}</h1><p class="subtitle">${L("Koppeling, taal, meldingen naar je telefoon, toegang en probleemoplossing.", "Connection, language, notifications to your phone, access and troubleshooting.")}</p></div></div>
-      ${jumpBar("instellingen", [["#h-conn", L("Koppeling", "Connection"), 1], ["#h-lang", L("Taal", "Language")], ["#h-notify", L("Meldingen", "Notifications")], ["#h-mqtt", "Home Assistant"],
+      ${jumpBar("instellingen", [["#h-conn", L("Koppeling", "Connection"), 1], ["#h-sites", "Sites"], ["#h-lang", L("Taal", "Language")], ["#h-notify", L("Meldingen", "Notifications")], ["#h-mqtt", "Home Assistant"],
         ["#h-adguard", L("DNS-filter", "DNS filter")], ["#h-access", L("Toegang", "Access")], ["#h-backups", "Backups"], ["#h-kiosk", L("Muurscherm", "Wall display")], ["#h-debug", L("Probleemoplossing", "Troubleshooting")]])}
       <div class="settings">
         <section class="card" aria-labelledby="h-conn"><h2 id="h-conn">${L("Koppeling", "Connection")}</h2><div id="set-conn"></div></section>
+        <section class="card" aria-labelledby="h-sites"><h2 id="h-sites">Sites</h2>
+          <p class="help" style="margin:-4px 0 12px">${L("Heeft je controller meerdere sites, dan kan Sonar ze allemaal bewaken. Elke site krijgt een eigen overzicht, meldingen en historie; je wisselt linksboven. De hoofdsite is de site waar Sonar zelf in staat.", "If your controller has several sites, Sonar can watch them all. Each site gets its own overview, issues and history; you switch at the top left. The main site is the site Sonar itself is in.")}</p><div id="set-sites"></div></section>
+        <div class="banner" data-secondary>${icon("info")}<span>${L("Home Assistant, het DNS-filter en de UniFi-backups horen bij de hoofdsite en stel je daar in. De poortcheck en 'Dit apparaat' werken ook alleen daar: alleen in dat netwerk kan Sonar de apparaten zelf bereiken.", "Home Assistant, the DNS filter and the UniFi backups belong to the main site and are set up there. The port check and 'This device' also only work there: only in that network can Sonar reach the devices itself.")}</span></div>
         <section class="card" aria-labelledby="h-lang"><h2 id="h-lang">${L("Taal", "Language")}</h2>
           <p class="help" style="margin:-4px 0 12px">${L("Geldt voor het dashboard, de meldingen die Sonar verstuurt en de namen in Home Assistant.", "Applies to the dashboard, the notifications Sonar sends and the names in Home Assistant.")}</p>${langSwitch(true)}</section>
         <section class="card" aria-labelledby="h-notify"><h2 id="h-notify">${L("Meldingen versturen", "Sending notifications")}</h2>
           <p class="help" style="margin:-4px 0 4px">${L("Krijg een bericht als er iets misgaat: via Home Assistant, ntfy, Discord, Slack of een eigen webhook.", "Get a message when something goes wrong: via Home Assistant, ntfy, Discord, Slack or your own webhook.")}</p><div id="set-notify"></div></section>
-        <section class="card" aria-labelledby="h-mqtt"><h2 id="h-mqtt">Home Assistant (MQTT)</h2>
+        <section class="card" aria-labelledby="h-mqtt" data-local><h2 id="h-mqtt">Home Assistant (MQTT)</h2>
           <p class="help" style="margin:-4px 0 4px">${L("Zet de netwerkscore, meldingen, internetsnelheid, datagebruik en een speedtest-knop in Home Assistant. HA herkent alles vanzelf via MQTT-discovery.", "Put the network score, issues, internet speed, data usage and a speed test button in Home Assistant. HA picks everything up automatically via MQTT discovery.")}</p><div id="set-mqtt"></div></section>
-        <section class="card" aria-labelledby="h-adguard"><h2 id="h-adguard">${L("DNS-filter: AdGuard Home of Pi-hole", "DNS filter: AdGuard Home or Pi-hole")}</h2>
+        <section class="card" aria-labelledby="h-adguard" data-local><h2 id="h-adguard">${L("DNS-filter: AdGuard Home of Pi-hole", "DNS filter: AdGuard Home or Pi-hole")}</h2>
           <p class="help" style="margin:-4px 0 4px">${L("Wat je slimme apparaten opzoeken, of je DNS-servers het doen, wat er aan malware werd tegengehouden en wie je filter overslaat. Met AdGuard Home ook namen bij je verbindingen. Sonar leest alleen.", "What your smart devices look up, whether your DNS servers work, what malware was blocked and who skips your filter. With AdGuard Home also names for your connections. Sonar only reads.")}</p><div id="set-adguard"></div></section>
         <section class="card" aria-labelledby="h-access"><h2 id="h-access">${L("Toegang", "Access")}</h2><div id="set-access"></div></section>
-        <section class="card" aria-labelledby="h-backups"><h2 id="h-backups">${L("UniFi-backups", "UniFi backups")}</h2><div id="set-backups"></div></section>
+        <section class="card" aria-labelledby="h-backups" data-local><h2 id="h-backups">${L("UniFi-backups", "UniFi backups")}</h2><div id="set-backups"></div></section>
         <section class="card" aria-labelledby="h-kiosk"><h2 id="h-kiosk">${L("Muurscherm", "Wall display")}</h2>
           <p class="help" style="margin:-4px 0 12px">${L("Een rustige weergave op volledig scherm voor een tablet aan de muur. Bewaar de link op het apparaat; staat de inlog aan, dan log je daar één keer in.", "A calm full-screen view for a tablet on the wall. Save the link on that device; if the login is on, you log in there once.")}</p>
           <div class="wiz-actions" style="margin-top:0"><a class="btn" href="#/kiosk">${L("Rustig", "Calm")}</a><a class="btn" href="#/kiosk/globe">${L("Met globe", "With globe")}</a><a class="btn" href="#/kiosk/paper">${L("E-paper (zwart-wit)", "E-paper (black and white)")}</a></div></section>
@@ -2392,7 +2448,11 @@
       if (b.dataset.act === "change") { wiz.step = 2; wiz.address = ""; showWizard(2); }
       if (b.dataset.act === "demo") { wiz.step = 1; showWizard(1); }
     });
-    loadNotify(); loadMqtt(); loadAgSettings(); loadAccess(); loadBackups(); loadDebug();
+    loadNotify(); loadMqtt(); loadAgSettings(); loadAccess(); loadBackups(); loadDebug(); loadSites();
+    $("#set-sites").addEventListener("click", (e) => {
+      if (e.target.closest("#sites-save")) saveSites(e.target.closest("#sites-save"));
+      if (e.target.closest("#site-add")) { const v = $("#site-manual").value.trim(); if (/^[A-Za-z0-9_-]{1,40}$/.test(v) && !sites.manual.includes(v)) { sites.manual.push(v); loadSites(); } }
+    });
     $("#set-adguard").addEventListener("click", (e) => { const b = e.target.closest("[data-ag]"); if (b) agAction(b.dataset.ag, b); });
     // een ander soort server: de velden passen zich aan, en een opgeslagen wachtwoord hoort daar niet meer bij
     $("#set-adguard").addEventListener("change", (e) => { if (e.target.matches("[data-ag-kind]")) { e.target.closest(".ag-row").dataset.pw = "0"; loadAgSettings(agRows()); } });
@@ -2412,6 +2472,43 @@
       <div class="wiz-actions" style="margin-top:20px"><button class="btn primary" data-act="change">${live ? L("Koppeling wijzigen", "Change connection") : L("Koppel mijn UniFi-controller", "Connect my UniFi controller")}</button>
       ${live ? `<button class="btn" data-act="demo">${L("Overschakelen naar demodata", "Switch to demo data")}</button>` : ""}</div>`;
   };
+
+  // ---- sites
+  async function loadSites(msg) {
+    const el = $("#set-sites"); if (!el) return;
+    let d;
+    try { d = await api("/api/sites?available=true"); } catch (e) { el.innerHTML = `<div class="banner err">${icon("octagon")}<span>${esc(e.message)}</span></div>`; return; }
+    const have = Object.fromEntries(d.sites.map((x) => [x.name, x]));
+    const avail = d.available || d.sites.map((x) => ({ name: x.name, desc: x.label }));
+    for (const n of sites.manual) if (!avail.some((a) => a.name === n)) avail.push({ name: n, desc: n });   // zelf ingevuld
+    const rows = avail.map((a) => {
+      const cur = have[a.name], primary = !!cur?.primary;
+      const st = !cur ? "" : cur.last_error ? badge("warning", L("fout", "error"), "alert") : cur.last_ok ? badge("ok", L(`${cur.devices} apparaten`, `${cur.devices} devices`), "check") : badge("info", L("start…", "starting…"));
+      return `<div class="site-row" data-site="${esc(a.name)}">
+        <label class="check"><input type="checkbox" data-site-on ${cur || sites.manual.includes(a.name) ? "checked" : ""} ${primary ? "disabled" : ""}> <span><b>${esc(a.desc || a.name)}</b> <span class="cell-sub num">${esc(a.name)}</span>${primary ? ` ${badge("info", L("hoofdsite", "main site"))}` : ""}</span></label>
+        <input class="input" data-site-label maxlength="60" value="${esc(cur && cur.label !== cur.name ? cur.label : a.desc || a.name)}" aria-label="${L("Naam in Sonar", "Name in Sonar")}">
+        <span class="site-st">${st}</span></div>`;
+    }).join("");
+    const manual = d.available ? "" : `<p class="help" style="margin:0 0 8px">${L("De lijst met sites is nu niet op te vragen bij de controller. Vul de interne naam van een site zelf in: die staat in het adres van UniFi Network (…/manage/<b>naam</b>/dashboard).", "The list of sites can't be fetched from the controller right now. Enter the internal name of a site yourself: it is in the UniFi Network address (…/manage/<b>name</b>/dashboard).")}</p>
+      <div class="vuln-pub-row" style="margin:0 0 12px"><input class="input" id="site-manual" maxlength="40" autocomplete="off" spellcheck="false" placeholder="${L("interne sitenaam", "internal site name")}" aria-label="${L("Interne sitenaam", "Internal site name")}"><button type="button" class="btn" id="site-add">${L("Toevoegen", "Add")}</button></div>`;
+    el.innerHTML = `${manual}
+      ${d.available && avail.length < 2 ? `<p class="help" style="margin:0">${L("Je controller heeft één site. Maak je in UniFi een tweede site aan, dan kun je die hier aanvinken.", "Your controller has one site. If you create a second site in UniFi, you can tick it here.")}</p>` : `<div class="site-list">${rows}</div>
+        <p class="help" style="margin:10px 0 0">${L(`Hooguit ${d.max} sites. Na opslaan start Sonar de metingen opnieuw; een nieuwe site heeft na ongeveer een minuut zijn eerste gegevens.`, `At most ${d.max} sites. After saving, Sonar restarts its polling; a new site has its first data after about a minute.`)}</p>
+        ${msg ? `<div class="banner ${msg[0] === "err" ? "err" : ""}" style="margin-top:12px">${icon(msg[0] === "err" ? "octagon" : "check")}<span>${esc(msg[1])}</span></div>` : ""}
+        <div class="wiz-actions"><button type="button" class="btn primary" id="sites-save">${L("Opslaan", "Save")}</button></div>`}`;
+    hydrateIcons(el);
+  }
+  async function saveSites(btn) {
+    btn.disabled = true;
+    const list = [...document.querySelectorAll("#set-sites .site-row")].filter((r) => r.querySelector("[data-site-on]").checked)
+      .map((r) => ({ name: r.dataset.site, label: r.querySelector("[data-site-label]").value.trim() }));
+    try {
+      await post("/api/sites/save", { sites: list });
+      sites.list = null;
+      if (site.get() && !list.some((x) => x.name === site.get())) return site.switchTo("");
+      loadSites(["ok", L("Opgeslagen. Sonar start de metingen opnieuw.", "Saved. Sonar is restarting its polling.")]);
+    } catch (e) { loadSites(["err", e.message]); }
+  }
 
   // ---- meldingen versturen
   const KIND = {
@@ -3384,6 +3481,7 @@
     return `M${x1},${y1} Q${mx.toFixed(1)},${my.toFixed(1)} ${x2},${y2}`;
   }
   function mountWorld() {
+    if (noGw()) return noGwPage("wereld", L("Wereld", "World"), L("De wereldkaart komt uit het verkeerslogboek van de gateway.", "The world map comes from the gateway's traffic log."));
     const W = window.WORLD;
     world.view = null;
     world.globe?.destroy(); world.globe = null;
@@ -3489,7 +3587,7 @@
     world.after = 0; world.seen = new Set();
     loadWorld(); worldLoop();
   }
-  UPDATERS.wereld = () => loadWorld();
+  UPDATERS.wereld = () => { if (!noGw()) loadWorld(); };
   // ---- zoomen en verschuiven: we passen alleen de viewBox aan, de kaart blijft één SVG
   const ZMAX = 12;
   function applyView() {

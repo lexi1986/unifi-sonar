@@ -161,7 +161,8 @@ def traffic(ts: float, rnd: random.Random = R) -> tuple[float, float]:
 
 
 class MockNetwork:
-    def __init__(self) -> None:
+    def __init__(self, branch: bool = False) -> None:
+        self.branch = branch   # een tweede, kleinere site (voor wie meerdere sites op één controller bewaakt)
         self.t = 0.0
         self.now = 0           # wandkloktijd, gezet door de collector
         self.speedtest_started: float | None = None
@@ -796,4 +797,10 @@ class MockNetwork:
         self.advance(dt)
         sta = self.stat_sta(dt)
         devs = self.stat_device(dt, sta)
-        return devs, sta, self.stat_health(devs)
+        health = self.stat_health(devs)
+        if self.branch:      # het filiaal: een eigen router (geen UniFi-gateway), en zonder de schuur en het kantoor
+            gone = {d["mac"] for d in devs if d.get("name") in ("AP Schuur", "AP Kantoor") or d.get("type") == "uxg"}
+            devs = [d for d in devs if d["mac"] not in gone]
+            sta = [c for c in sta if c.get("ap_mac") not in gone and c.get("sw_mac") not in gone]
+            health = [{"subsystem": "wan", "status": "unknown"}, {"subsystem": "www", "status": "unknown"}]
+        return devs, sta, health

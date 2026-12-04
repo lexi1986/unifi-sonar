@@ -167,7 +167,9 @@ def normalize_legacy(devices: list[dict], clients: list[dict], health: list[dict
 
     avail = _num(gateway_wan.get("availability"))
     wan = {
-        "up": (www.get("status") or wan_h.get("status")) == "ok",
+        # Een site zonder UniFi-gateway (alleen AP's of switches) heeft geen internetverbinding die UniFi kan meten:
+        # dan is 'up' onbekend, niet 'weg'.
+        "up": (www.get("status") or wan_h.get("status")) == "ok" if gateway_raw else None,
         "latency_ms": _num(www.get("latency")) or _num(gateway_wan.get("latency_average")),
         "loss_pct": round(100 - avail, 2) if avail is not None else None,
         "wan_ip": wan_h.get("wan_ip", ""),

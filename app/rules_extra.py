@@ -639,10 +639,12 @@ def run_all(out: list[dict], snap: dict, db, ts: int, issue, run=None) -> None:
     run = run or (lambda src, fn, *args: fn(*args))
     gw = next((d["mac"] for d in snap["devices"] if d["type"] == "gateway"), None)
     ins = snap.get("insights") or {}
-    run("dns_leaks", dns_leaks, out, snap, db, ts, issue)
-    run("wan_outages", wan_outages, out, db, ts, issue, gw)
+    has_gw = snap.get("has_gateway", True)
+    if has_gw:      # zonder UniFi-gateway (eigen router) is er geen verkeerslog, internetmeting of firewall van UniFi
+        run("dns_leaks", dns_leaks, out, snap, db, ts, issue)
+        run("wan_outages", wan_outages, out, db, ts, issue, gw)
     seg = (snap.get("config") or {}).get("segments")
-    if seg:
+    if seg and has_gw:
         run("firewall", firewall_audit, out, seg, issue)
     run("connect_failures", connect_failures, out, ins, issue)
     run("anomalies", anomalies, out, snap, ins, ts, issue)
@@ -650,8 +652,9 @@ def run_all(out: list[dict], snap: dict, db, ts: int, issue, run=None) -> None:
     run("channel_advice", channel_advice, out, snap, ins, db, ts)
     run("advisories", advisory_issues, out, ins, issue)
     run("vuln", vuln_issue, out, ins, issue)
-    run("public_ip", public_ip, out, snap, issue, gw)
-    run("bufferbloat", bufferbloat, out, snap, issue, gw)
+    if has_gw:
+        run("public_ip", public_ip, out, snap, issue, gw)
+        run("bufferbloat", bufferbloat, out, snap, issue, gw)
     run("backup", backup_stale, out, snap, issue, gw)
     run("quarantine", quarantined, out, db, issue)
     from . import adguard

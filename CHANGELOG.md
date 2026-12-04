@@ -2,6 +2,16 @@
 
 All notable changes to UniFi Sonar. Versions follow [semantic versioning](https://semver.org).
 
+## 1.19.0 – 2026-12-04
+
+### Added
+- **Several sites on one controller.** If your UniFi controller has more than one site, Sonar can now watch them all from one install. Tick the extra sites under Settings → Sites; each site gets its own overview, issues, history, channel plan, usage and timeline, and you switch between them at the top left. Notifications say which site they are about, and a link in a notification opens the right site. If the whole controller is unreachable you get one message, not one per site.
+- The site Sonar itself is in stays the main site. The DNS filter, the port check and Shodan lookup, "This device", Home Assistant and the controller backups only work there, because only in that network can Sonar reach the devices itself. On other sites those parts are hidden.
+- With a single site nothing changes: same database, same addresses, no switcher.
+- Each site sends its own notifications and daily summary. Saving the list of sites restarts polling for all sites.
+
+- **Sites without a UniFi gateway.** A site where your own router or firewall does the routing, with only switches and access points in UniFi, is watched like any other: devices, Wi-Fi, clients, channels, issues and the network map. Sonar no longer reports "internet is down" there, skips the checks that need a gateway (port forwards, VPN, firewall, DNS leaks, outages) and stops asking UniFi for traffic it doesn't have. The Internet and World pages and the Security page explain why they are empty. This also applies to a single-site install without a UniFi gateway.
+
 ## 1.18.0 – 2026-12-04
 
 ### Changed

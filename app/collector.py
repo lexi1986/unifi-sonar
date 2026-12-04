@@ -50,7 +50,7 @@ class Collector:
     def __init__(self, settings: Settings, db: DB):
         self.s = settings
         self.db = db
-        self.mock = MockNetwork() if settings.mode == "mock" else None
+        self.mock = MockNetwork(branch=not settings.primary) if settings.mode == "mock" else None
         self.client = None if self.mock else UnifiClient(settings, persist_pin=True)
         self.prev: dict | None = None
         self.latest: dict | None = db.get_kv("latest")
@@ -83,6 +83,7 @@ class Collector:
         self._cu_checked = 0
         self.dpi: list[dict] = []
         self.step_errors: dict[str, str] = {}   # onderdelen van de meting die nu mislukken (de rest loopt door)
+        self.has_gateway = True                 # staat er een UniFi-gateway op deze site? (elke meting bijgewerkt)
         self.advisories: dict = db.get_kv("advisories") or {}
         self.vuln = vulnscan.VulnScan(settings, db, self.mock)
         self.adguard = adguard.AdGuard(settings, db, self.mock)
@@ -181,6 +182,8 @@ class Collector:
 
     async def _collect_ips(self, ts: int, dt: float) -> None:
         """IPS-blokkades bijhouden: in demo elke tick, live hooguit elke 5 minuten."""
+        if not self.has_gateway:
+            return
         if self.mock:
             self.db.store_ips([normalize_ips(f) for f in self.mock.ips_flows(ts, dt)])
             return
@@ -203,6 +206,8 @@ class Collector:
 
     async def _collect_flows(self, ts: int, dt: float) -> None:
         """Verbindingen voor de wereldkaart: in demo elke tick, live elke minuut (UniFi levert ze per minuut)."""
+        if not self.has_gateway:
+            return
         if self.mock:
             self.db.store_flows([normalize_flow(f) for f in self.mock.flows(ts, dt)])
             return
@@ -590,7 +595,7 @@ class Collector:
         prev = s["started"]
         s.update(running=True, started=time.time(), error=None)   # meteen, zodat een tweede klik geen tweede test start
         try:
-            probed = await self._bloat_prepare()
+            probed = await self._bloat_prepare() if self.s.primary else None   # vertraging meet Sonar op zijn eigen lijn
             if self.mock:
                 self.mock.start_speedtest(time.time())
             else:
@@ -611,6 +616,8 @@ class Collector:
         """Elke 6 uur de automatische backups kopiëren; desgewenst eens per dag een verse laten maken."""
         now, d = int(time.time()), self.s.data_dir
         public = (self.s.backup_keys or {}).get("public")
+        if not self.s.primary:      # de backup is van de hele controller: de hoofdsite haalt hem op
+            return
         if not force and now - self._bk_checked < 6 * 3600:
             return
         self._bk_checked = now
@@ -697,6 +704,8 @@ class Collector:
 
     async def sync_speedtests(self, force: bool = False) -> None:
         """Speedtest-historie van de controller overnemen (elk uur), zodat hij langer bewaard blijft."""
+        if not self.has_gateway:      # zonder UniFi-gateway meet UniFi geen internetverkeer
+            return
         now = int(time.time())
         if not force and now - self._st_checked < 3600:
             return
@@ -716,6 +725,8 @@ class Collector:
 
     async def sync_usage(self, force: bool = False) -> None:
         """Datagebruik per dag en maand van de controller overnemen (elk uur), zodat het langer bewaard blijft."""
+        if not self.has_gateway:      # zonder UniFi-gateway meet UniFi geen internetverkeer
+            return
         now = int(time.time())
         if not force and now - self._usage_checked < 3600:
             return
@@ -783,6 +794,11 @@ class Collector:
                 raise ControllerError(explain_errors([e])) from e
             raise
         snap["ts"] = ts
+        snap["site"] = self.s.site
+        # Niet elke site heeft een UniFi-gateway: soms doet een eigen router of firewall dat werk en hangen er alleen
+        # switches en AP's aan de controller. Dan valt er niets te meten aan internet, verbruik, verbindingen of de IPS.
+        self.has_gateway = snap["has_gateway"] = (any(d["type"] == "gateway" for d in snap["devices"])
+                                                  or bool((snap.get("wan") or {}).get("wan_ip")))
         events = self._enrich(snap)
         self.db.store(snap, events)
         self.prev = snap      # meteen: mislukt er hierna iets, dan komen dezelfde gebeurtenissen niet elke ronde terug

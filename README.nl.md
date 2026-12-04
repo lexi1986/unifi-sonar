@@ -61,6 +61,7 @@ UniFi Sonar leest je UniFi-controller uit (gateway, switches, access points en a
 - **Backups van je UniFi-controller:** Sonar bewaart een kopie van de automatische backups van de controller en kan elke dag een verse laten maken, zodat je er nog een hebt als de controller crasht.
 - **Verplichte inlog** met een wachtwoord onder *Instellingen → Toegang*, en desgewenst een **passkey** (vingerafdruk, gezicht of beveiligingssleutel) ernaast.
 - **Muurscherm:** een rustige weergave op volledig scherm voor een tablet, desgewenst met de globe, en een zwart-witversie voor e-paper.
+- **Meerdere sites op één controller:** Sonar kan elke site van een multisite-controller bewaken. Elke site krijgt een eigen overzicht, meldingen, historie en berichten, en je wisselt linksboven. Het DNS-filter, de poortcheck, Home Assistant en de backups van de controller horen bij de site waar Sonar zelf in staat. Een site zonder UniFi-gateway (een eigen router, alleen switches en AP's in UniFi) werkt ook.
 - **Demomodus** met een nagebootst netwerk, zodat je zonder controller kunt rondkijken.
 - **Nederlands of Engels:** wissel met **NL | EN** in de bovenbalk of onder *Instellingen → Taal*. De taal geldt voor het dashboard, alle meldingen en adviezen, berichten naar je telefoon en de sensornamen in Home Assistant. Meldingen en de tijdlijn worden in beide talen bewaard, dus ook de historie wisselt mee. Bij de eerste start volgt Sonar de taal van je browser.
 

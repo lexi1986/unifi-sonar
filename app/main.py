@@ -9,6 +9,8 @@ import platform
 import re
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -44,7 +46,7 @@ from . import passkeys as passkey_mod  # noqa: E402
 from . import setup as setup_mod  # noqa: E402
 from . import vulnscan as vulnscan_mod  # noqa: E402
 from .collector import Collector  # noqa: E402
-from .config import Settings, Thresholds  # noqa: E402
+from .config import Settings, SiteSettings, Thresholds  # noqa: E402
 from .db import DB  # noqa: E402
 from .i18n import L  # noqa: E402
 from .rules import ips_ignored  # noqa: E402
@@ -53,6 +55,7 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("unifi_sonar")
 DATA_DIR = os.environ.get("DATA_DIR") or str(ROOT / "data")
+MAX_SITES = 12       # zoveel sites van één controller bewaakt één Sonar hooguit (elke site is een eigen verzamelaar)
 
 
 def _login_required(s: Settings) -> bool:
@@ -60,16 +63,79 @@ def _login_required(s: Settings) -> bool:
     return not (s.configured and s.mode == "mock")
 
 
+_site_ctx: ContextVar[str | None] = ContextVar("sonar_site", default=None)   # de site van dit verzoek (None = de hoofdsite)
+
+
+@dataclass
+class SiteRuntime:
+    """Eén bewaakte site: eigen database en eigen verzamelaar."""
+    name: str
+    label: str
+    primary: bool
+    db: DB | None = None
+    collector: Collector | None = None
+    task: asyncio.Task | None = None
+
+
 class Runtime:
-    """Houdt instellingen, database en collector bij; kan na de wizard opnieuw starten."""
+    """Houdt instellingen en, per site, de database en de verzamelaar bij; kan na de wizard opnieuw starten.
+
+    Meestal is er één site. Staan er onder 'sites' extra sites van dezelfde controller, dan krijgt elke site zijn eigen
+    database en verzamelaar. `collector` en `db` wijzen naar de site van het lopende verzoek (kop X-Sonar-Site), en
+    anders naar de hoofdsite: de site waar Sonar zelf in staat."""
 
     def __init__(self) -> None:
         self.settings = Settings.load(DATA_DIR)
         i18n.set_server(self.settings.language)
-        self.db: DB | None = None
-        self.collector: Collector | None = None
-        self.task: asyncio.Task | None = None
+        self.sites: dict[str, SiteRuntime] = {}
 
+    # ---- welke sites
+    def site_list(self) -> list[tuple[str, str, bool]]:
+        """(naam, label, hoofdsite) voor elke site die bewaakt moet worden; de hoofdsite eerst."""
+        s = self.settings
+        labels = {x.get("name"): (x.get("label") or "").strip() for x in s.sites or [] if isinstance(x, dict) and x.get("name")}
+        out = [(s.site, labels.get(s.site) or s.site, True)]
+        if s.mode in ("live", "mock"):
+            out += [(n, lab or n, False) for n, lab in labels.items() if n != s.site][:MAX_SITES - 1]
+        return out
+
+    @property
+    def multi(self) -> bool:
+        return len(self.site_list()) > 1
+
+    def current(self) -> SiteRuntime | None:
+        return self.sites.get(_site_ctx.get() or self.settings.site)
+
+    @property
+    def primary(self) -> SiteRuntime | None:
+        return self.sites.get(self.settings.site)
+
+    @property
+    def collector(self) -> Collector | None:
+        cur = self.current()
+        return cur.collector if cur else None
+
+    @collector.setter
+    def collector(self, value: Collector | None) -> None:       # tests zetten zo een verzamelaar neer
+        self._slot().collector = value
+
+    @property
+    def db(self) -> DB | None:
+        cur = self.current()
+        return cur.db if cur else None
+
+    @db.setter
+    def db(self, value: DB | None) -> None:
+        self._slot().db = value
+
+    def _slot(self) -> SiteRuntime:
+        name = _site_ctx.get() or self.settings.site
+        return self.sites.setdefault(name, SiteRuntime(name, name, name == self.settings.site))
+
+    def collectors(self) -> list[Collector]:
+        return [x.collector for x in self.sites.values() if x.collector]
+
+    # ---- starten en stoppen
     async def start(self) -> None:
         s = self.settings
         if _login_required(s) and not auth_mod.enabled(s.auth):
@@ -78,22 +144,38 @@ class Runtime:
         if not s.configured:
             log.info("Nog niet ingesteld: open het dashboard om de setup-wizard te doorlopen")
             return
-        self.db = DB(s.database)
-        self.collector = Collector(s, self.db)
-        await self.collector.seed_history()
-        self.task = asyncio.create_task(self.collector.run())
-        log.info("Gestart in modus %s", s.mode)
+        sites = self.site_list()
+        for name, label, primary in sites:
+            try:
+                await self._start_site(name, label if len(sites) > 1 else "", primary)
+            except Exception:  # noqa: BLE001 – één site die niet wil starten mag de andere niet tegenhouden
+                if primary:
+                    raise
+                log.exception("Site '%s' kon niet starten; de andere sites draaien wel", name)
+        log.info("Gestart in modus %s%s", s.mode, f" met {len(self.sites)} sites" if len(self.sites) > 1 else "")
+
+    async def _start_site(self, name: str, label: str, primary: bool) -> None:
+        view = SiteSettings(self.settings, name, label, primary)
+        site = SiteRuntime(name, label or name, primary, DB(view.database))
+        site.collector = Collector(view, site.db)
+        if not primary:      # ligt de hele controller eruit, dan meldt alleen de hoofdsite dat
+            site.collector.notifier.controller_down_elsewhere = lambda: bool(self.primary and self.primary.collector
+                                                                              and self.primary.collector.last_error)
+        self.sites[name] = site
+        await site.collector.seed_history()
+        site.task = asyncio.create_task(site.collector.run())
 
     async def stop(self) -> None:
-        if self.task:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
-        if self.collector and self.collector.client:
-            await self.collector.client.close()
-        if self.collector:
-            await self.collector.notifier.close()
-            await self.collector.ha.stop()
-        self.task = self.collector = None
+        for site in list(self.sites.values()):
+            if site.task:
+                site.task.cancel()
+                await asyncio.gather(site.task, return_exceptions=True)
+            if site.collector and site.collector.client:
+                await site.collector.client.close()
+            if site.collector:
+                await site.collector.notifier.close()
+                await site.collector.ha.stop()
+        self.sites = {}
 
     async def apply(self, settings: Settings) -> None:
         await self.stop()
@@ -186,10 +268,34 @@ async def guard(request: Request, call_next):
     must_setup = not locked and _login_required(rt.settings)
     if path.startswith("/api/") and path not in AUTH_OPEN and (must_setup or (locked and not auth_mod.token_valid(rt.settings.auth, token))):
         return JSONResponse({"detail": "auth_required"}, 401)
-    resp = await call_next(request)
+    site = (request.headers.get("x-sonar-site") or request.query_params.get("site") or "").strip()
+    if not path.startswith("/api/") or path in AUTH_OPEN:
+        site = ""     # de inlogroutes zijn voor iedereen open en horen bij geen site: zo leert niemand zonder inlog sitenamen
+    if site and site not in {n for n, _, _ in rt.site_list()}:
+        # Een site die Sonar niet (meer) bewaakt nooit stil naar de hoofdsite laten gaan: pauzeren of kanalen wijzigen
+        # zou dan op het verkeerde netwerk terechtkomen.
+        return JSONResponse({"detail": "unknown_site", "site": site}, 400)
+    tok = _site_ctx.set(site or None)   # altijd zetten: een verbinding wordt hergebruikt
+    try:
+        resp = await call_next(request)
+    finally:
+        _site_ctx.reset(tok)
     if locked and token and path.startswith("/api/") and path not in AUTH_OPEN and auth_mod.should_renew(token):
         _set_session(resp, request, renew_of=token)   # wie blijft komen, blijft ingelogd (bijvoorbeeld een tablet aan de muur)
     return resp
+
+
+def _primary() -> Collector | None:
+    """De verzamelaar van de hoofdsite: wat bij Sonars eigen netwerk hoort (Home Assistant, DNS-filter, backups)."""
+    return rt.primary.collector if rt.primary else None
+
+
+def _local_only() -> None:
+    """Dit kan alleen op de site waar Sonar zelf in staat: daar kan Sonar de apparaten en de DNS-server bereiken."""
+    cur = rt.current()
+    if cur and not cur.primary:
+        raise HTTPException(400, L("Dit werkt alleen op de hoofdsite: de site waar Sonar zelf in staat.",
+                                   "This only works on the main site: the site Sonar itself is in."))
 
 
 def _need() -> tuple[Collector, DB]:
@@ -206,10 +312,19 @@ def _bucket(hours: float) -> int:
 def status():
     s = rt.settings
     lang = {"language": i18n.current(), "language_set": bool(s.language)}
-    if not s.configured or not rt.collector:
+    if not s.configured:
         return {"setup_required": True, "mode": s.mode, "now": int(time.time()), **lang}
+    name = _site_ctx.get() or s.site
+    label, primary = next(((lab, p) for n, lab, p in rt.site_list() if n == name), (name, name == s.site))
+    site = {"name": name, "label": label, "primary": primary, "multi": rt.multi}
     c = rt.collector
+    if not c:      # ingesteld, maar deze site draait (nog) niet: herstart na opslaan, of de site kon niet starten
+        return {"setup_required": False, "mode": s.mode, "source": None, **lang, "site": site, "last_ok": None,
+                "last_error": L("Deze site draait nu niet. Sonar start net opnieuw, of de site kon niet starten (kijk dan in het log).",
+                                "This site isn't running right now. Sonar is just restarting, or the site could not start (then check the log)."),
+                "poll_seconds": s.poll_seconds, "now": int(time.time()), "thresholds": vars(s.thresholds)}
     return {"setup_required": False, "mode": s.mode, "source": (c.latest or {}).get("source"), **lang,
+            "site": site,
             "last_ok": c.last_ok, "last_error": c.last_error,
             "poll_seconds": s.poll_seconds, "now": int(time.time()),
             "thresholds": vars(s.thresholds)}
@@ -227,8 +342,8 @@ async def language_save(req: LanguageRequest):
     s.language = rt.settings.language = req.language
     s.save()
     i18n.set_server(req.language)
-    if rt.collector:
-        await rt.collector.language_changed()
+    for c in rt.collectors():
+        await c.language_changed()
     return {"ok": True, "language": req.language}
 
 
@@ -287,6 +402,8 @@ async def setup_save(req: SetupRequest):
     if not result["ok"]:
         raise HTTPException(400, result.get("error") or L("Verbindingstest mislukt", "Connection test failed"))
     s = Settings.load(DATA_DIR)
+    if result["url"] != s.controller_url or (req.site or "default") != s.site:
+        s.sites = []      # een andere controller of hoofdsite: de extra sites horen daar niet meer bij
     s.mode, s.controller_url, s.site, s.verify_tls = "live", result["url"], req.site or "default", req.verify_tls
     s.tls_pin = result.get("tls_pin") or ""
     s.api_key, s.username, s.password = req.api_key, req.username, req.password
@@ -303,6 +420,78 @@ async def setup_demo(req: SetupRequest):
     s.save()
     await rt.apply(s)
     return {"ok": True}
+
+
+# ----------------------------------------------------------------------- meerdere sites
+DEMO_SITES = [{"name": "default", "desc": "Thuis"}, {"name": "filiaal", "desc": "Filiaal"}]
+SITE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+
+class SiteIn(BaseModel):
+    name: str = Field(max_length=40)
+    label: str = Field(default="", max_length=60)
+
+
+class SitesSave(BaseModel):
+    sites: list[SiteIn] = Field(max_length=MAX_SITES)
+
+
+async def _controller_sites() -> list[dict] | None:
+    """De sites die de controller kent: [{name, desc}], of None als dat nu niet op te vragen is."""
+    s = rt.settings
+    if s.mode == "mock":
+        return DEMO_SITES
+    c = _primary()
+    if not c or not c.client:
+        return None
+    return await c.client.sites()
+
+
+@app.get("/api/sites")
+async def sites_view(available: bool = False):
+    """De sites die Sonar bewaakt, met per site hoe het ervoor staat. 'available' vraagt de controller ook welke er zijn."""
+    out = []
+    for name, label, primary in rt.site_list():
+        site = rt.sites.get(name)
+        c = site.collector if site else None
+        snap = (c.latest if c else None) or {}
+        sev = {"critical": 0, "warning": 0, "info": 0}
+        for i in snap.get("issues") or []:
+            if not i.get("muted") and i.get("severity") in sev:
+                sev[i["severity"]] += 1
+        out.append({"name": name, "label": label, "primary": primary, "running": bool(c), "last_ok": c.last_ok if c else None,
+                    "last_error": (c.last_error if c else L("Deze site kon niet starten; kijk in het log.",
+                                                            "This site could not start; check the log.")),
+                    "devices": len(snap.get("devices") or []), "clients": len(snap.get("clients") or []), "issues": sev,
+                    "score": (snap.get("health") or {}).get("score")})
+    cur = rt.current()
+    return {"multi": rt.multi, "current": cur.name if cur else rt.settings.site, "max": MAX_SITES, "sites": out,
+            "available": await _controller_sites() if available else None}
+
+
+@app.post("/api/sites/save")
+async def sites_save(req: SitesSave):
+    """Welke sites van deze controller Sonar bewaakt. De hoofdsite (waar Sonar zelf in staat) blijft altijd; die stel je
+    in bij de koppeling. Elke extra site krijgt een eigen database en wordt apart uitgelezen."""
+    s = Settings.load(DATA_DIR)
+    if not s.configured:
+        raise HTTPException(409, "setup_required")
+    names = [x.name.strip() for x in req.sites]
+    if any(not SITE_NAME.match(n) for n in names) or len(set(names)) != len(names):
+        raise HTTPException(400, L("Gebruik de interne sitenaam uit UniFi (letters en cijfers), elke site één keer.",
+                                   "Use the internal site name from UniFi (letters and digits), each site once."))
+    known = await _controller_sites()
+    if known is not None:
+        missing = [n for n in names if n not in {k["name"] for k in known}]
+        if missing:
+            raise HTTPException(400, L(f"De controller kent deze site niet: {', '.join(missing)}",
+                                       f"The controller doesn't know this site: {', '.join(missing)}"))
+    s.sites = [{"name": x.name.strip(), "label": x.label.strip()} for x in req.sites]
+    if all(x["name"] == s.site for x in s.sites) and not any(x["label"] for x in s.sites):
+        s.sites = []
+    s.save()
+    await rt.apply(s)
+    return {"ok": True, "sites": [{"name": n, "label": lab, "primary": p} for n, lab, p in rt.site_list()]}
 
 
 # ----------------------------------------------------------------------- inlog
@@ -615,7 +804,7 @@ def _mqtt_cfg(req: MqttSave) -> dict:
 @app.get("/api/mqtt")
 def mqtt_info():
     cfg = ha_mqtt.config(rt.settings)
-    status = rt.collector.ha.status if rt.collector else {}
+    status = _primary().ha.status if _primary() else {}
     return {**{k: v for k, v in cfg.items() if k != "password"}, "has_password": bool(cfg.get("password")), "status": status}
 
 
@@ -649,9 +838,9 @@ async def mqtt_presence(req: PresenceSave):
     s.mqtt = {**ha_mqtt.config(s), "presence": devices, "presence_grace": req.grace}
     s.save()
     rt.settings.mqtt = s.mqtt
-    if rt.collector:
-        await rt.collector.ha.stop()
-        rt.collector.ha.start()
+    if _primary():
+        await _primary().ha.stop()
+        _primary().ha.start()
     return {"ok": True, "devices": devices}
 
 
@@ -662,9 +851,9 @@ async def mqtt_save(req: MqttSave):
     s.mqtt = cfg
     s.save()
     rt.settings.mqtt = cfg
-    if rt.collector:
-        await rt.collector.ha.stop()
-        rt.collector.ha.start()
+    if _primary():
+        await _primary().ha.stop()
+        _primary().ha.start()
     return {"ok": True}
 
 
@@ -711,13 +900,13 @@ def notify_save(req: NotifySave):
     s.notify = {"channels": channels, "delay_min": req.delay_min, "digest_hour": req.digest_hour, "base_url": base}
     s.save()
     rt.settings.notify = s.notify
-    if rt.collector and rt.db:
-        issues = (rt.collector.latest or {}).get("issues", [])
+    for col in rt.collectors():      # kanalen gelden voor alle sites
+        issues = (col.latest or {}).get("issues", [])
         for c in channels:
             if c["id"] not in stored:
-                rt.collector.notifier.baseline(c["id"], issues)   # wat nu al openstaat niet alsnog sturen
+                col.notifier.baseline(c["id"], issues)   # wat nu al openstaat niet alsnog sturen
         for cid in set(stored) - {c["id"] for c in channels}:
-            rt.db.drop_notified(cid)
+            col.db.drop_notified(cid)
     return {"ok": True}
 
 
@@ -879,7 +1068,7 @@ def me(request: Request, ip: str | None = Query(None, max_length=45)):
     collector, db = _need()
     addr, c = _viewer(request, collector, ip)
     snap = collector.latest or {}
-    if c is None:
+    if c is None or not rt.current().primary:    # op een andere site kan hetzelfde privéadres van iemand anders zijn
         return {"found": False, "ip": addr}
     devs = {d["mac"]: d for d in snap.get("devices", [])}
     up = devs.get(c.get("ap_mac") or c.get("sw_mac") or "", {})
@@ -1168,6 +1357,8 @@ def selftest_result(req: SelftestResult, request: Request):
     """Een meting bewaren met wie en waar: het apparaat (aan het IP-adres), de AP, de band en het signaal op dat moment."""
     collector, db = _need()
     addr, c = _viewer(request, collector)
+    if not rt.current().primary:
+        c = None      # op een andere site kan hetzelfde privéadres van een ander apparaat zijn
     devs = {d["mac"]: d["name"] for d in (collector.latest or {}).get("devices", [])}
     row = {"ts": int(time.time()), "mac": (c or {}).get("mac"), "name": (c or {}).get("name") or addr, "room": req.room.strip(),
            "ap": devs.get((c or {}).get("ap_mac") or (c or {}).get("sw_mac") or ""), "band": None if (c or {}).get("wired") else (c or {}).get("band"),
@@ -1203,12 +1394,12 @@ async def advisories_settings(req: AdvisorySettings):
     s = Settings.load(DATA_DIR)
     s.advisories = rt.settings.advisories = req.enabled
     s.save()
-    if rt.collector:
-        rt.collector._adv_checked = 0
+    for col in rt.collectors():
+        col._adv_checked = 0
         if req.enabled:
-            await rt.collector._collect_advisories(int(time.time()))
+            await col._collect_advisories(int(time.time()))
         else:
-            rt.collector.advisories = {}
+            col.advisories = {}
     return {"ok": True}
 
 
@@ -1228,6 +1419,7 @@ class VulnSettings(BaseModel):
 
 @app.post("/api/vulnscan/settings")
 async def vulnscan_settings(req: VulnSettings):
+    _local_only()
     collector, _ = _need()
     if req.public_ip is not None:
         req.public_ip = req.public_ip.strip()
@@ -1250,6 +1442,7 @@ async def vulnscan_settings(req: VulnSettings):
 @app.post("/api/vulnscan/run")
 async def vulnscan_run():
     """Start alleen de poortcheck op apparaten uit de controller; er is bewust geen doel mee te geven."""
+    _local_only()
     collector, _ = _need()
     if not collector.latest:
         raise HTTPException(409, L("Sonar heeft nog geen gegevens van je netwerk.", "Sonar has no data from your network yet."))
@@ -1321,6 +1514,7 @@ def adguard_view():
 
 @app.post("/api/adguard/settings")
 def adguard_settings(req: AdGuardSave):
+    _local_only()
     collector, _ = _need()
     s = Settings.load(DATA_DIR)
     old = {"instances": [], "personal": False, "watch": {}, **(s.adguard or {})}
@@ -1338,6 +1532,7 @@ def adguard_settings(req: AdGuardSave):
 
 @app.post("/api/adguard/test")
 async def adguard_test(req: AdGuardInstance):
+    _local_only()
     inst = _ag_instances([req])
     if not inst:
         raise HTTPException(400, L("Vul het adres van de beheerpagina in.", "Enter the address of the admin page."))
@@ -1351,6 +1546,7 @@ class AdGuardWatch(BaseModel):
 
 @app.post("/api/adguard/watch")
 def adguard_watch(req: AdGuardWatch):
+    _local_only()
     collector, _ = _need()
     mac = req.mac.lower()
     s = Settings.load(DATA_DIR)
@@ -1425,6 +1621,7 @@ def backups_info():
 
 @app.post("/api/backups/settings")
 def backups_settings(req: BackupSettings):
+    _local_only()
     s = Settings.load(DATA_DIR)
     s.backup_daily = rt.settings.backup_daily = req.daily
     s.save()
@@ -1434,6 +1631,7 @@ def backups_settings(req: BackupSettings):
 @app.post("/api/backups/run")
 async def backups_run():
     """Knop 'Nu een backup maken'."""
+    _local_only()
     collector, _ = _need()
     await collector.collect_backups(force=True, create=True)
     if collector.backup_status["error"]:
@@ -1453,6 +1651,7 @@ class BackupDownload(BaseModel):
 @app.post("/api/backups/encrypt")
 def backups_encrypt(req: BackupEncrypt, request: Request):
     """Versleuteling aanzetten. De herstelcode is één keer te zien."""
+    _local_only()
     if not auth_mod.enabled(rt.settings.auth):
         raise HTTPException(403, L("Zet eerst de inlog aan onder Instellingen → Toegang.", "First turn on the login under Settings → Access."))
     if rt.settings.backup_keys:

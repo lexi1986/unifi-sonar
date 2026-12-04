@@ -327,7 +327,7 @@ class AdGuard:
 
     def instances(self) -> list[dict]:
         inst = [i for i in self.cfg["instances"] if i.get("url")][:MAX_INSTANCES]
-        if not inst and self.mock:
+        if not inst and self.mock and self.s.primary:
             return [{"name": "AdGuard 1", "url": "http://192.168.1.22"}, {"name": "AdGuard 2", "url": "http://192.168.1.23"}]
         return inst
 

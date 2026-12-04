@@ -418,8 +418,10 @@ def evaluate(snap: dict, db, th: Thresholds, ts: int) -> list[dict]:
         i["src"] = "core"
     failed: dict[str, str] = snap.setdefault("rule_errors", {})
 
+    scope = str(snap.get("site") or "")
+
     def run(src: str, fn, *args) -> None:
-        guarded(out, failed, src, fn, *args)
+        guarded(out, failed, src, fn, *args, _scope=scope)
 
     run("new_devices", _new_devices, out, snap, db, ts, name)
     run("speedtest", _speedtest_check, out, db, ts, gw)
@@ -430,11 +432,14 @@ def evaluate(snap: dict, db, th: Thresholds, ts: int) -> list[dict]:
     run("controller_quiet", _controller_quiet, out, snap)
     if cfg.get("wlans") is not None:
         run("config", _config_checks, out, snap, cfg, name)
-    if cfg.get("forwards") is not None:
+    # Port forwards, VPN en de firewall tussen netwerken zijn werk van de UniFi-gateway. Staat die er niet (een eigen
+    # router doet het), dan zeggen de instellingen in de controller niets over wat er echt openstaat.
+    has_gw = snap.setdefault("has_gateway", gw is not None or wan["up"] is not None)
+    if cfg.get("forwards") is not None and has_gw:
         run("exposure", _exposure_checks, out, snap, cfg, db, ts, ignores)
-    if cfg.get("vpn") is not None:
+    if cfg.get("vpn") is not None and has_gw:
         run("vpn", _vpn_checks, out, cfg, db, ts)
-    if cfg.get("segments"):
+    if cfg.get("segments") and has_gw:
         run("segments", _segment_checks, out, snap, cfg["segments"], name)
     rules_extra.run_all(out, snap, db, ts, _issue, run)
     _self_check(out, snap, failed)
@@ -442,10 +447,10 @@ def evaluate(snap: dict, db, th: Thresholds, ts: int) -> list[dict]:
     return out
 
 
-_logged: dict[str, str] = {}    # per controle de fout die al in het log staat
+_logged: dict[tuple, str] = {}    # per site en controle de fout die al in het log staat
 
 
-def guarded(out: list[dict], failed: dict[str, str], src: str, fn, *args) -> None:
+def guarded(out: list[dict], failed: dict[str, str], src: str, fn, *args, _scope: str = "") -> None:
     """Eén controle draaien. Loopt die vast, dan vervallen alleen zijn eigen (halve) meldingen en gaat de rest door;
     de verzamelaar laat de meldingen van de vorige keer dan staan. Elke melding onthoudt van welke controle hij komt."""
     n = len(out)
@@ -454,11 +459,11 @@ def guarded(out: list[dict], failed: dict[str, str], src: str, fn, *args) -> Non
     except Exception as e:  # noqa: BLE001 – bewust alles: één kapotte controle mag het dashboard niet blind maken
         del out[n:]
         failed[src] = msg = f"{type(e).__name__}: {e}"[:200]
-        if _logged.get(src) != msg:        # de traceback één keer, niet elke minuut opnieuw
-            _logged[src] = msg
+        if _logged.get((_scope, src)) != msg:        # de traceback één keer (per site), niet elke minuut opnieuw
+            _logged[(_scope, src)] = msg
             log.exception("Controle '%s' mislukt", src)
     else:
-        _logged.pop(src, None)
+        _logged.pop((_scope, src), None)
         for i in out[n:]:
             i.setdefault("src", src)
 

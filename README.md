@@ -69,6 +69,7 @@ A live map, flat or as a rotating 3D globe, of every connection through your gat
 - **Backups of your UniFi controller:** Sonar keeps a copy of the controller's automatic backups and can have a fresh one made every day, so you still have one when the controller crashes.
 - **Required login** with a password under *Settings → Access*, and optionally a **passkey** (fingerprint, face or security key) next to it.
 - **Wall display:** a calm full-screen view for a tablet, optionally with the globe, plus a black-and-white version for e-paper screens.
+- **Several sites on one controller:** Sonar can watch every site of a multi-site controller. Each site gets its own overview, issues, history and notifications, and you switch at the top left. The DNS filter, port check, Home Assistant and controller backups belong to the site Sonar itself is in. A site without a UniFi gateway (your own router, only switches and APs in UniFi) works too.
 - **Demo mode** with a simulated network, so you can look around without a controller.
 
 ## Screenshots
