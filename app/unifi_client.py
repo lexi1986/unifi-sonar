@@ -170,6 +170,7 @@ def normalize_legacy(devices: list[dict], clients: list[dict], health: list[dict
         "latency_ms": _num(www.get("latency")) or _num(gateway_wan.get("latency_average")),
         "loss_pct": round(100 - avail, 2) if avail is not None else None,
         "wan_ip": wan_h.get("wan_ip", ""),
+        **public_ip_of(wan_h.get("wan_ip", ""), gateway_raw),
         "isp": wan_h.get("isp_name", ""),
         # 0 betekent "nog nooit een snelheidstest gedraaid"
         "xput_down": _num(www.get("xput_down")) or None,
@@ -489,6 +490,26 @@ def normalize_usage(rows: list[dict]) -> list[dict]:
         tx = (_num(r.get("wan-tx_bytes"), 0) or 0) + (_num(r.get("wan2-tx_bytes"), 0) or 0)
         out.append({"ts": int(r["time"] / 1000), "rx": round(rx), "tx": round(tx)})
     return out
+
+
+def _global_ip(v) -> bool:
+    try:
+        return ipaddress.ip_address(str(v or "")).is_global
+    except ValueError:
+        return False
+
+
+def public_ip_of(wan_ip: str, gw: dict | None) -> dict:
+    """Het adres waarmee je van buiten zichtbaar bent. Meestal het WAN-adres van de gateway. Zit de gateway achter het
+    modem van de provider (dubbele NAT), dan is dat een privéadres; UniFi zoekt dan zelf op hoe de buitenwereld hem ziet
+    (geo_info, dezelfde opzoeking als de providernaam)."""
+    if _global_ip(wan_ip):
+        return {"public_ip": wan_ip, "public_source": "wan"}
+    for key in ("active_geo_info", "geo_info"):
+        for g in ((gw or {}).get(key) or {}).values():
+            if isinstance(g, dict) and _global_ip(g.get("address")):
+                return {"public_ip": g["address"], "public_source": "geo"}
+    return {"public_ip": "", "public_source": None}
 
 
 def _chan(v) -> int | None:

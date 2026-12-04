@@ -42,6 +42,7 @@ from . import notify as notify_mod  # noqa: E402
 from . import adguard, ha_mqtt, identify, pihole  # noqa: E402
 from . import passkeys as passkey_mod  # noqa: E402
 from . import setup as setup_mod  # noqa: E402
+from . import vulnscan as vulnscan_mod  # noqa: E402
 from .collector import Collector  # noqa: E402
 from .config import Settings, Thresholds  # noqa: E402
 from .db import DB  # noqa: E402
@@ -1222,17 +1223,23 @@ def vulnscan_view():
 class VulnSettings(BaseModel):
     outside: bool | None = None
     nightly: bool | None = None
+    public_ip: str | None = Field(default=None, max_length=45)   # handmatig, bij dubbele NAT; leeg = automatisch
 
 
 @app.post("/api/vulnscan/settings")
 async def vulnscan_settings(req: VulnSettings):
     collector, _ = _need()
+    if req.public_ip is not None:
+        req.public_ip = req.public_ip.strip()
+        if req.public_ip and not vulnscan_mod.public_address(req.public_ip):
+            raise HTTPException(400, L("Dat is geen publiek IP-adres. Vul het adres in dat je provider je geeft, of laat het leeg.",
+                                       "That is not a public IP address. Enter the address your provider gives you, or leave it empty."))
     s = Settings.load(DATA_DIR)
     s.vulnscan = {**collector.vuln.options, **req.model_dump(exclude_none=True)}
     rt.settings.vulnscan = s.vulnscan
     s.save()
-    ip = ((collector.latest or {}).get("wan") or {}).get("wan_ip") or ""
-    if req.outside and ip:
+    ip, _ = collector.vuln.public_ip(collector.latest or {})
+    if (req.outside or (req.public_ip is not None and collector.vuln.options["outside"])) and ip:
         await collector.vuln.refresh_outside(ip, int(time.time()))
     elif req.outside is False:
         collector.vuln.outside = None

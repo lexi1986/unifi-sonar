@@ -240,6 +240,19 @@ class VulnScan:
             self.kev = {**self.kev, "error": str(e)[:200]}
         self.db.set_kv("kev", self.kev)
 
+    def public_ip(self, snap: dict) -> tuple[str, str | None]:
+        """Welk adres Sonar bij Shodan opzoekt, en waar het vandaan komt: 'manual' (Instellingen), 'wan' (de gateway),
+        'geo' (UniFi's eigen opzoeking, bij dubbele NAT achter het modem van de provider) of None (alleen het WAN-adres)."""
+        manual = (self.options.get("public_ip") or "").strip()
+        if manual:
+            return manual, "manual"
+        wan = snap.get("wan") or {}
+        if wan.get("public_ip"):
+            return wan["public_ip"], wan.get("public_source") or "wan"
+        if self.mock and wan.get("wan_ip"):
+            return wan["wan_ip"], "wan"      # de demo gebruikt een documentatieadres (203.0.113.x), dat niet 'publiek' telt
+        return wan.get("wan_ip") or "", None
+
     async def refresh_outside(self, ip: str, ts: int) -> None:
         prev = (self.outside or {}).get("first_seen") or {}
         if self.mock:
@@ -262,7 +275,7 @@ class VulnScan:
             await self.refresh_kev(ts)
         if ts < time.time() - 120:   # de demo vult zich met metingen uit het verleden
             return
-        ip = (snap.get("wan") or {}).get("wan_ip") or ""
+        ip, _ = self.public_ip(snap)
         out = self.outside or {}
         if self.options["outside"] and ip and (ts - (out.get("fetched") or 0) >= DAY or out.get("ip") != ip):
             await self.refresh_outside(ip, ts)
@@ -386,7 +399,10 @@ class VulnScan:
         checked_fw = sum(bool(x["version"]) for x in inv) if advisories_on and items else 0
         cover = self._coverage(inv, checked_fw, advisories_on, items, sysinfo, kev, out, p, answered, tried)
         rules = self.for_rules(snap.get("config"))
+        pub, src = self.public_ip(snap)
+        wan = snap.get("wan") or {}
         return {"options": self.options, "mock": bool(self.mock), "running": self.running,
+                "public": {"ip": pub, "source": src, "wan_ip": wan.get("wan_ip") or "", "detected": wan.get("public_ip") or ""},
                 "kev": {"fetched": self.kev.get("fetched"), "count": len(kev), "error": self.kev.get("error")},
                 "summary": {"exploited": len(rows) + rules["exploited"], "findings": rules["findings"],
                             "checked": checked_fw + answered, "total": len(inv) + len(clients)},
@@ -411,7 +427,7 @@ class VulnScan:
                     "text": {"ok": L("Bekeken met Shodan InternetDB. Die gegevens zijn tot een week oud en de CVE's zijn afgeleid uit versienummers, dus mogelijk niet echt van toepassing.",
                                      "Checked with Shodan InternetDB. The data is up to a week old and the CVEs are inferred from version numbers, so they may not really apply."),
                              "nodata": L("Shodan kent dit adres niet. Dat zegt niets over of het veilig is.", "Shodan doesn't know this address. That says nothing about whether it is safe."),
-                             "nat": L("Je gateway heeft geen publiek adres (bijvoorbeeld CGNAT), dus er valt niets op te zoeken.", "Your gateway has no public address (CGNAT, for example), so there is nothing to look up."),
+                             "nat": L("Sonar vond geen publiek adres: je gateway heeft een privéadres (achter een modem of CGNAT) en UniFi gaf het adres van buiten niet door. Vul het hieronder handmatig in, of het is echt niet van buiten bereikbaar (CGNAT).", "Sonar found no public address: your gateway has a private address (behind a modem or CGNAT) and UniFi didn't report the outside address. Enter it manually below, or it really isn't reachable from outside (CGNAT)."),
                              "error": L("Shodan was niet bereikbaar.", "Shodan could not be reached.")}.get(st, L("Staat uit. Als je dit aanzet, gaat je publieke adres naar Shodan.", "Switched off. If you turn it on, your public address is sent to Shodan."))})
         sk = p.get("skipped") or {}
         n_skip = (sk.get("iot") or 0) + (sk.get("guest") or 0) + (sk.get("unknown") or 0) + (sk.get("limit") or 0)

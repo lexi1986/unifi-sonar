@@ -1765,8 +1765,23 @@
             `Checks ${d.plan.targets} devices on ${d.plan.ports} admin ports, in about ${d.plan.minutes} min. Sonar only connects and closes right away: no passwords and no exploits.${notSeen ? ` ${notSeen} devices are skipped: ${sk.iot} smart devices, ${sk.guest} guests and ${sk.unknown + sk.limit} other.` : ""} The check runs from Sonar's network, so it says nothing about what your smart devices can reach.`)}${p.ran ? ` ${L("Laatst", "Last run")}: ${stamp(p.ran)}.` : ""}</p>
            <div class="wiz-actions"><button type="button" class="btn" id="vuln-run" ${d.plan.targets ? "" : "disabled"}>${p.ran ? L("Opnieuw controleren", "Check again") : L("Poorten controleren", "Check ports")}</button></div>`}
       <label class="check"><input type="checkbox" id="vuln-nightly" ${d.options.nightly ? "checked" : ""}> ${L("Elke nacht tussen 3 en 5 uur herhalen", "Repeat every night between 3 and 5 am")}</label>
-      <label class="check" style="margin-top:8px"><input type="checkbox" id="vuln-outside" ${d.options.outside ? "checked" : ""}> ${L("Mijn publieke adres dagelijks opzoeken bij Shodan InternetDB (je adres gaat dan naar Shodan)", "Look up my public address daily at Shodan InternetDB (your address is then sent to Shodan)")}</label>`;
+      <label class="check" style="margin-top:8px"><input type="checkbox" id="vuln-outside" ${d.options.outside ? "checked" : ""}> ${L("Mijn publieke adres dagelijks opzoeken bij Shodan InternetDB (je adres gaat dan naar Shodan)", "Look up my public address daily at Shodan InternetDB (your address is then sent to Shodan)")}</label>
+      ${vulnPublic(d.public || {}, d.options.public_ip || "")}`;
     hydrateIcons(el);
+  }
+  function vulnPublic(pub, manual) {
+    const ip = `<span class="num">${esc(pub.ip || "")}</span>`, wan = `<span class="num">${esc(pub.wan_ip || "")}</span>`;
+    const line = pub.source === "manual" ? L(`Publiek adres: ${ip} (handmatig ingevuld).`, `Public address: ${ip} (entered manually).`)
+      : pub.source === "geo" ? L(`Publiek adres: ${ip}, uitgelezen via UniFi. Je gateway zit achter een modem (eigen adres ${wan}).`, `Public address: ${ip}, read via UniFi. Your gateway sits behind a modem (own address ${wan}).`)
+      : pub.source === "wan" ? L(`Publiek adres: ${ip} (het WAN-adres van je gateway).`, `Public address: ${ip} (your gateway's WAN address).`)
+      : pub.wan_ip ? L(`Geen publiek adres gevonden: je gateway heeft ${wan}.`, `No public address found: your gateway has ${wan}.`)
+      : L("Sonar kent je publieke adres nog niet.", "Sonar doesn't know your public address yet.");
+    return `<div class="vuln-pub">
+        <p class="help" style="margin:0">${line} ${L("Zit je gateway achter het modem van je provider (dubbele NAT) en klopt dit niet, vul dan zelf je publieke adres in. Leeg laten is automatisch.", "If your gateway sits behind your provider's modem (double NAT) and this is wrong, enter your public address yourself. Leave empty for automatic.")}</p>
+        <div class="vuln-pub-row"><input class="input" id="vuln-pubip" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="45"
+          placeholder="${L("automatisch", "automatic")}" value="${esc(manual)}" aria-label="${L("Publiek IP-adres (handmatig)", "Public IP address (manual)")}">
+          <button type="button" class="btn" id="vuln-pubsave">${L("Opslaan", "Save")}</button></div>
+      </div>`;
   }
   function bindVuln() {
     const el = $("#sec-vuln");
@@ -1775,6 +1790,7 @@
       try {
         if (b) { b.disabled = true; await post("/api/vulnscan/accept", { mac: b.dataset.acc, port: +b.dataset.port, accepted: b.dataset.on === "1" }); }
         else if (e.target.closest("#vuln-run")) { e.target.closest("#vuln-run").disabled = true; await post("/api/vulnscan/run", {}); }
+        else if (e.target.closest("#vuln-pubsave")) { e.target.closest("#vuln-pubsave").disabled = true; await post("/api/vulnscan/settings", { public_ip: $("#vuln-pubip").value }); }
         else return;
       } catch (err) { alert(err.message); }
       loadVuln();

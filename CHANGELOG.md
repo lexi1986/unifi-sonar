@@ -2,6 +2,11 @@
 
 All notable changes to UniFi Sonar. Versions follow [semantic versioning](https://semver.org).
 
+## 1.17.0 – 2026-12-04
+
+### Added
+- **Your public address behind a provider modem (double NAT).** If your gateway sits behind the modem of your provider, UniFi reports a private WAN address, so the Shodan lookup said there was nothing to look up. Sonar now takes the address UniFi itself sees from outside (the same lookup that gives your provider's name). Under Security → Vulnerabilities you can also enter your public address yourself; a manual address always wins, and leaving it empty means automatic. The page shows which address Sonar uses and where it comes from. Private and CGNAT addresses are refused.
+
 ## 1.16.1 – 2026-11-24
 
 ### Fixed

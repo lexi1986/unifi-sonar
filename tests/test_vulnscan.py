@@ -180,3 +180,45 @@ def test_stale_ports_raise_an_info_issue_only():
     out = []
     rules_extra.vuln_issue(out, {"vuln": {"findings": 2, "exploited": 0, "stale": 0}}, lambda key, sev, *a, **kw: {"key": key, "severity": sev})
     assert [(i["key"], i["severity"]) for i in out] == [("vuln:findings", "warning")]
+
+
+def test_public_address_behind_a_modem(tmp_path):
+    """Dubbele NAT: de gateway heeft een privéadres achter het modem van de provider. Dan neemt Sonar het adres dat UniFi
+    zelf van buiten ziet (geo_info); een handmatig ingevuld adres gaat altijd voor."""
+    from app.unifi_client import public_ip_of
+    assert public_ip_of("93.184.216.34", {"geo_info": {"WAN": {"address": "93.184.216.35"}}}) == {"public_ip": "93.184.216.34", "public_source": "wan"}
+    assert public_ip_of("192.168.178.20", {"geo_info": {"WAN": {"address": "93.184.216.34"}}}) == {"public_ip": "93.184.216.34", "public_source": "geo"}
+    assert public_ip_of("100.64.3.9", {"geo_info": {"WAN": {"address": "100.64.3.9"}}}) == {"public_ip": "", "public_source": None}   # CGNAT
+    assert public_ip_of("192.168.178.20", None)["public_ip"] == ""
+    v = scan(tmp_path, mock=False)
+    snap = {"wan": {"wan_ip": "192.168.178.20", "public_ip": "93.184.216.34", "public_source": "geo"}}
+    assert v.public_ip(snap) == ("93.184.216.34", "geo")
+    assert v.public_ip({"wan": {"wan_ip": "192.168.178.20"}}) == ("192.168.178.20", None)              # zoals vroeger
+    v.s.vulnscan = {"public_ip": "93.184.216.35"}
+    assert v.public_ip(snap) == ("93.184.216.35", "manual")
+    view = v.view(snap, {}, [], False)
+    assert view["public"] == {"ip": "93.184.216.35", "source": "manual", "wan_ip": "192.168.178.20", "detected": "93.184.216.34"}
+
+
+def test_manual_public_ip_is_validated(tmp_path, monkeypatch):
+    import asyncio as _a
+    import pytest
+    from fastapi.testclient import TestClient
+    from app import main
+    from app.collector import Collector
+    monkeypatch.setenv("NO_DOTENV", "1")
+    st = Settings(mode="mock", db_path=str(tmp_path / "s.db"), mock_seed_hours=0, data_dir=str(tmp_path))
+    col = Collector(st, DB(st.db_path))
+    _a.run(col.tick())
+    monkeypatch.setattr(main.rt, "collector", col)
+    monkeypatch.setattr(main.rt, "db", col.db)
+    monkeypatch.setattr(main.rt, "settings", st)
+    monkeypatch.setattr(main, "DATA_DIR", str(tmp_path))
+    c = TestClient(main.app)
+    for bad in ("192.168.1.1", "100.64.0.1", "geen-ip", "10.0.0.1"):
+        assert c.post("/api/vulnscan/settings", json={"public_ip": bad}).status_code == 400, bad
+    assert c.post("/api/vulnscan/settings", json={"public_ip": " 93.184.216.34 "}).status_code == 200
+    assert Settings.load(str(tmp_path)).vulnscan["public_ip"] == "93.184.216.34"
+    assert c.get("/api/vulnscan").json()["public"]["source"] == "manual"
+    assert c.post("/api/vulnscan/settings", json={"public_ip": ""}).status_code == 200                   # terug naar automatisch
+    assert c.get("/api/vulnscan").json()["public"]["source"] != "manual"

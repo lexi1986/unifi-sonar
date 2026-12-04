@@ -958,3 +958,8 @@ body.kiosk .jumpbar { display: none; }
   .ch-act { justify-content: flex-start; }
   .ch-how { grid-template-columns: 1fr !important; }
 }
+
+/* Beveiliging: publiek adres (handmatig bij dubbele NAT) */
+.vuln-pub { margin-top: 12px; }
+.vuln-pub-row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.vuln-pub-row .input { flex: 1 1 200px; max-width: 280px; }
