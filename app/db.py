@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import i18n
@@ -51,6 +53,8 @@ CREATE INDEX IF NOT EXISTS ix_client ON client_samples(mac, ts);
 CREATE INDEX IF NOT EXISTS ix_client_ts ON client_samples(ts);
 CREATE INDEX IF NOT EXISTS ix_wan ON wan_samples(ts);
 CREATE INDEX IF NOT EXISTS ix_events ON events(ts);
+CREATE INDEX IF NOT EXISTS ix_port_ts ON port_samples(ts);
+CREATE INDEX IF NOT EXISTS ix_radio_ts ON radio_samples(ts);
 """
 
 TS_TABLES = ("device_samples", "radio_samples", "port_samples", "client_samples", "wan_samples", "events", "ips_events")
@@ -64,6 +68,7 @@ class DB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         self.lock = threading.Lock()
+        self._tl = threading.local()
         self._migrate()
 
     def _migrate(self) -> None:
@@ -83,8 +88,24 @@ class DB:
         self.conn.commit()
 
     def q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        memo = getattr(self._tl, "memo", None)   # per thread: alleen de regelronde zelf leest uit het geheugen
+        if memo is not None and (sql, args) in memo:
+            return memo[(sql, args)]
         with self.lock:
-            return self.conn.execute(sql, args).fetchall()
+            rows = self.conn.execute(sql, args).fetchall()
+        if memo is not None:
+            memo[(sql, args)] = rows
+        return rows
+
+    @contextmanager
+    def memo(self):
+        """Binnen dit blok geeft dezelfde leesquery hetzelfde antwoord zonder opnieuw de database in te gaan. Voor de
+        regelronde: die draait één keer per taal met precies dezelfde query's. Alleen gebruiken rond code die leest."""
+        self._tl.memo = {}
+        try:
+            yield
+        finally:
+            self._tl.memo = None
 
     # ------------------------------------------------------------------ writes
     def store(self, snap: dict, events: list[dict]) -> None:
@@ -101,7 +122,7 @@ class DB:
             c.executemany("INSERT INTO port_samples VALUES (?,?,?,?,?,?,?,?,?)", [
                 (ts, d["mac"], p["idx"], int(p["up"]), p["speed"], p.get("errors_delta"), p.get("drops_delta"),
                  p.get("rx_bps"), p.get("tx_bps"))
-                for d in snap["devices"] for p in d["ports"]])
+                for d in snap["devices"] for p in d["ports"] if p["up"]])   # een poort zonder link heeft niets te melden
             c.executemany("INSERT INTO client_samples VALUES (?,?,?,?,?,?,?,?)", [
                 (ts, x["mac"], x["ap_mac"], x["band"], x["signal"], x["satisfaction"], x.get("retry_pct"), x["tx_rate_mbps"])
                 for x in snap["clients"]])
@@ -150,6 +171,8 @@ class DB:
             self.conn.execute("DELETE FROM issues WHERE resolved_at IS NOT NULL AND resolved_at < ?", (before_ts,))
             self.conn.execute("DELETE FROM client_usage WHERE period='hour' AND ts < ?", (before_ts,))
             self.conn.execute("DELETE FROM client_usage WHERE period='day' AND ts < ?", (before_ts - 400 * 86400,))
+        with self.lock:
+            self.conn.execute("PRAGMA optimize")   # houdt de statistieken bij waarmee SQLite de goede index kiest
 
     # ------------------------------------------------------------- negeren
     def mute(self, key: str, until: int | None, created: int, title) -> None:
@@ -299,18 +322,46 @@ class DB:
     def store_usage(self, period: str, rows: list[dict]) -> None:
         """Rapportregels van de controller. De lopende dag/maand groeit mee, maar een totaal wordt nooit lager:
         begint de controller opnieuw te tellen (zoals na de overstap naar PostgreSQL in Network 11), dan blijft wat
-        Sonar al had staan. Een maand is daarna minstens de som van de dagen die Sonar van die maand heeft."""
+        Sonar al had staan. Daarna worden de maanden bijgewerkt uit de dagen, zie _months_from_days."""
         with self.lock, self.conn:
             self.conn.executemany("INSERT INTO usage VALUES (?,?,?,?) ON CONFLICT(period, ts) DO UPDATE SET "
                                   "rx=MAX(rx, excluded.rx), tx=MAX(tx, excluded.tx)",
                                   [(period, r["ts"], r["rx"], r["tx"]) for r in rows])
-            months = [r[0] for r in self.conn.execute("SELECT ts FROM usage WHERE period='month' ORDER BY ts")]
-            for i, start in enumerate(months):
-                end = months[i + 1] if i + 1 < len(months) else 2 ** 40
-                self.conn.execute(
-                    "UPDATE usage SET rx=MAX(rx, IFNULL((SELECT SUM(rx) FROM usage WHERE period='day' AND ts>=? AND ts<?), 0)), "
-                    "tx=MAX(tx, IFNULL((SELECT SUM(tx) FROM usage WHERE period='day' AND ts>=? AND ts<?), 0)) "
-                    "WHERE period='month' AND ts=?", (start, end, start, end, start))
+            self._months_from_days(int(time.time()))
+
+    @staticmethod
+    def _ymd(ts: int) -> tuple[int, int, int]:
+        """Bij welke dag hoort deze rij? Zes uur speling, voor een controller in een andere tijdzone dan Sonar."""
+        t = time.localtime(ts + 6 * 3600)
+        return t.tm_year, t.tm_mon, t.tm_mday
+
+    def _months_from_days(self, now: int) -> None:
+        """Een maand is de som van zijn dagen. Heeft Sonar elke dag van de maand (tot vandaag), dan is die som het
+        maandtotaal: UniFi Network 11 geeft over een lang venster een onnauwkeurig totaal, en heeft geen maandrapport
+        meer. Ontbreken er dagen (oude maanden waarvan alleen het maandrapport er nog is), dan is de maand minstens
+        die som. Binnen de transactie van store_usage."""
+        c = self.conn
+        months = {self._ymd(r["ts"])[:2]: r["ts"] for r in c.execute("SELECT ts FROM usage WHERE period='month'")}
+        agg: dict[tuple, list] = {}
+        for r in c.execute("SELECT ts, rx, tx FROM usage WHERE period='day'"):
+            y, m, d = self._ymd(r["ts"])
+            a = agg.setdefault((y, m), [0.0, 0.0, set()])
+            a[0] += r["rx"] or 0
+            a[1] += r["tx"] or 0
+            a[2].add(d)
+        ty, tm, td = self._ymd(now - 6 * 3600)
+        for (y, m), (rx, tx, days) in agg.items():
+            if (y, m) > (ty, tm):
+                continue
+            start = int(time.mktime((y, m, 1, 0, 0, 0, 0, 0, -1)))
+            nxt = int(time.mktime((y + (m == 12), m % 12 + 1, 1, 0, 0, 0, 0, 0, -1)))
+            expected = td if (y, m) == (ty, tm) else round((nxt - start) / 86400)
+            if (y, m) not in months:
+                c.execute("INSERT OR IGNORE INTO usage VALUES ('month', ?, ?, ?)", (start, rx, tx))
+            elif len(days) >= expected:
+                c.execute("UPDATE usage SET rx=?, tx=? WHERE period='month' AND ts=?", (rx, tx, months[(y, m)]))
+            else:
+                c.execute("UPDATE usage SET rx=MAX(rx, ?), tx=MAX(tx, ?) WHERE period='month' AND ts=?", (rx, tx, months[(y, m)]))
 
     def usage(self, period: str, since: int) -> list[dict]:
         return [dict(r) for r in self.q("SELECT ts, rx, tx FROM usage WHERE period=? AND ts>=? ORDER BY ts", (period, since))]
@@ -556,7 +607,7 @@ class DB:
     # ---------------------------------------------------------- window stats
     def client_window(self, since: int) -> dict[str, dict]:
         rows = self.q("SELECT mac, AVG(signal) sig, AVG(retry_pct) rt, AVG(satisfaction) sat, AVG(tx_rate) rate, "
-                      "COUNT(*) n FROM client_samples WHERE ts>=? GROUP BY mac", (since,))
+                      "COUNT(*) n FROM client_samples WHERE ts>=? GROUP BY +mac", (since,))
         return {r["mac"]: dict(r) for r in rows}
 
     def client_before(self, mac: str, t0: int, t1: int) -> dict | None:
@@ -568,7 +619,7 @@ class DB:
 
     def client_roams(self, since: int) -> dict[str, dict]:
         """Per client: aantal AP-wissels (n) en het tijdstip van de laatste (last)."""
-        rows = self.q("SELECT mac, ts, ap_mac FROM client_samples WHERE ts>=? AND ap_mac IS NOT NULL ORDER BY mac, ts", (since,))
+        rows = self.q("SELECT mac, ts, ap_mac FROM client_samples WHERE ts>=? AND ap_mac IS NOT NULL ORDER BY +mac, ts", (since,))
         roams: dict[str, dict] = {}
         prev: dict[str, str] = {}
         for r in rows:
@@ -581,12 +632,12 @@ class DB:
 
     def radio_window(self, since: int) -> dict[tuple, dict]:
         rows = self.q("SELECT mac, radio, AVG(cu_total) cu, AVG(interference) intf, AVG(retry_pct) rt, "
-                      "AVG(satisfaction) sat FROM radio_samples WHERE ts>=? GROUP BY mac, radio", (since,))
+                      "AVG(satisfaction) sat FROM radio_samples WHERE ts>=? GROUP BY +mac, radio", (since,))
         return {(r["mac"], r["radio"]): dict(r) for r in rows}
 
     def port_window(self, since: int) -> dict[tuple, dict]:
         rows = self.q("SELECT mac, idx, SUM(errors) err, SUM(drops) drp, MIN(ts) t0, MAX(ts) t1 "
-                      "FROM port_samples WHERE ts>=? GROUP BY mac, idx", (since,))
+                      "FROM port_samples WHERE ts>=? GROUP BY +mac, idx", (since,))
         out = {(r["mac"], r["idx"]): dict(r) for r in rows}
         flaps = self.q("SELECT entity_id, COUNT(*) n, MAX(ts) t FROM events WHERE ts>=? AND kind='port_down' "
                        "GROUP BY entity_id", (since,))

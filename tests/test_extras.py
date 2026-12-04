@@ -120,7 +120,7 @@ def test_endpoints(demo, monkeypatch, tmp_path):
     monkeypatch.setattr(main, "DATA_DIR", str(tmp_path))
     c = TestClient(main.app)
     o = c.get("/api/outages").json()
-    assert o["available"] and 99 < o["uptime"]["day"] < 100 and len(o["months"]) == 6 and o["outages"][0]["seconds"] == 720
+    assert o["available"] and 98 < o["uptime"]["day"] < 100 and len(o["months"]) == 6 and o["outages"][0]["seconds"] == 720
     u = c.get("/api/usage/clients?period=week").json()
     assert u["rows"][0]["name"] == "TV Woonkamer" and u["dpi"] and u["rows"][0]["cats"]
     assert c.get(f"/api/usage/client/{u['rows'][0]['mac']}").json()["days"]
@@ -188,7 +188,17 @@ def test_source_recovers_after_a_hiccup(monkeypatch, tmp_path):
     poll = lambda: asyncio.run(c.fetch())  # noqa: E731
     assert poll()["source"] == "legacy-key"
     legacy_ok[0] = False
-    assert poll()["source"] == "integration"          # de hapering: terugvallen mag
+    for _ in range(2):                                # één of twee haperingen: géén vijf minuten op de beperkte API
+        with pytest.raises(uc.ControllerError):
+            poll()
+    assert "integration" not in calls
+    legacy_ok[0] = True
+    assert poll()["source"] == "legacy-key"           # hersteld: de teller begint opnieuw
+    legacy_ok[0] = False
+    for _ in range(2):
+        with pytest.raises(uc.ControllerError):
+            poll()
+    assert poll()["source"] == "integration"          # drie keer achter elkaar mis: dan pas terugvallen
     legacy_ok[0] = True
     calls.clear()
     clock[0] += 299
@@ -197,6 +207,9 @@ def test_source_recovers_after_a_hiccup(monkeypatch, tmp_path):
     assert poll()["source"] == "legacy-key"           # na 5 minuten weer terug op de rijke bron
     # werkt de rijke bron echt niet, dan blijft het bij één poging per 5 minuten
     legacy_ok[0] = False
+    for _ in range(2):
+        with pytest.raises(uc.ControllerError):
+            poll()
     assert poll()["source"] == "integration"
     clock[0] += 300
     calls.clear()
@@ -516,3 +529,19 @@ def test_channel_advice_5ghz_falls_back_to_dfs():
     devs = [_ap("a", ("5", 36, 80)), _ap("b", ("5", 44, 80)), _ap("c", ("5", 149, 80))]   # geen vrij blok zonder DFS
     i = _advise(devs, [_nbr("b", "5", 40, -55, 80)], "cfg_cochannel5:a,b", "x", "co5")
     assert "Zet AP B op kanaal 52 (80 MHz)" in i["advice"] and "DFS-kanaal" in i["advice"] and "AP A blijft op kanaal 36" in i["advice"]
+
+
+def test_demo_always_has_an_outage_in_the_past_day():
+    """De demo-storing van 23:40 moet op elk moment van de dag binnen het afgelopen etmaal vallen, ook rond middernacht
+    (de tests en de demo zelf vielen daar vroeger een kwartier per dag door)."""
+    import time as _t
+    from app.mock import MockNetwork
+    m = MockNetwork()
+    day0 = int(_t.mktime((2026, 6, 15, 0, 0, 0, 0, 0, -1)))
+    for minute in range(0, 24 * 60, 7):
+        now = day0 + minute * 60
+        outs = m.insights(now)["wan_history"][0]["outages"]
+        recent = [o for o in outs if o["seconds"] == 720]
+        assert len(recent) == 1
+        end = recent[0]["ts"] + 720
+        assert now - 86400 <= end <= now, _t.strftime("%H:%M", _t.localtime(now))

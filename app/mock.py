@@ -682,7 +682,10 @@ class MockNetwork:
         """Zoals UnifiClient.insights: storingen, verbindingspogingen, anomalieën en wifi in de buurt."""
         day = 86400
         midnight = int(time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1)))
-        outages = [(midnight - 20 * 60, 12 * 60), (midnight - 6 * day + 9 * 3600, 300), (midnight - 19 * day, 2 * 3600 + 300),
+        # De recente storing is elke dag van 23:40 tot 23:52. Tot vandaag 23:52 is dat die van gisteren, daarna die van
+        # vandaag: zo valt hij altijd binnen het afgelopen etmaal (anders is de demo rond middernacht even 'storingsvrij').
+        recent = midnight - 20 * 60 + (day if now >= midnight + day - 8 * 60 else 0)
+        outages = [(recent, 12 * 60), (midnight - 6 * day + 9 * 3600, 300), (midnight - 19 * day, 2 * 3600 + 300),
                    (midnight - 47 * day, 40)]   # vaste tijdstippen: dezelfde storing houdt dezelfde id
         health = []
         for d in range(90, 0, -1):

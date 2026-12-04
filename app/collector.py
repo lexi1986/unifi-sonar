@@ -17,7 +17,7 @@ from .notify import Notifier
 from . import changes, channels, i18n
 from .i18n import L
 from .ha_mqtt import HAMqtt
-from .unifi_client import (UnifiClient, config_from_raw, normalize_config, normalize_flow, normalize_ips, normalize_legacy, normalize_usage, normalize_speedtest_state,
+from .unifi_client import (ControllerError, UnifiClient, controller_side, explain_errors, config_from_raw, normalize_config, normalize_flow, normalize_ips, normalize_legacy, normalize_usage, normalize_speedtest_state,
                            normalize_speedtests, wan_rates, normalize_client_usage, normalize_dpi)
 from . import adguard, advisories, backups, bufferbloat, schedules, vulnscan
 
@@ -82,6 +82,7 @@ class Collector:
         self._ins_checked = 0
         self._cu_checked = 0
         self.dpi: list[dict] = []
+        self.step_errors: dict[str, str] = {}   # onderdelen van de meting die nu mislukken (de rest loopt door)
         self.advisories: dict = db.get_kv("advisories") or {}
         self.vuln = vulnscan.VulnScan(settings, db, self.mock)
         self.adguard = adguard.AdGuard(settings, db, self.mock)
@@ -122,7 +123,8 @@ class Collector:
                     ev("device_online", "device", d["mac"], f"{d['name']} is weer online", f"{d['name']} is back online")
                 if d["uptime"] and p["uptime"] and d["uptime"] + 120 < p["uptime"]:
                     ev("device_reboot", "device", d["mac"], f"{d['name']} is herstart", f"{d['name']} restarted")
-                if p.get("version") and d.get("version") and p["version"] != d["version"]:
+                # Bij een bronwissel schrijft UniFi dezelfde versie anders (6.8.2.15592 ↔ 6.8.2): dat is geen update.
+                if p.get("version") and d.get("version") and p["version"] != d["version"] and prev.get("source") == snap.get("source"):
                     ev("device_upgrade", "device", d["mac"], f"{d['name']} bijgewerkt naar {d['version']}",
                        f"{d['name']} updated to {d['version']}")
             prad = {r["radio"]: r for r in (p or {}).get("radios", [])}
@@ -256,7 +258,7 @@ class Collector:
     # ------------------------------------------------------------ inzichten
     async def _collect_insights(self, ts: int) -> None:
         """Elk kwartier: internetstoringen (90 dagen), verbindingspogingen, anomalieën en wifi in de buurt."""
-        if ts - self._ins_checked < 900:
+        if ts - self._ins_checked < (60 if self.mock else 900):   # demo: elke ronde, zodat de storingen bij de klok passen
             return
         self._ins_checked = ts
         try:
@@ -286,7 +288,8 @@ class Collector:
                 else:
                     if self.client.source not in ("legacy-key", "legacy-login"):
                         return
-                    rows = await self.client.client_usage(period, now - back, now)
+                    have = {r["ts"] for r in self.db.q("SELECT DISTINCT ts FROM client_usage WHERE period=? AND ts>=?", (period, now - back))}
+                    rows = await self.client.client_usage(period, now - back, now, have)
                 self.db.store_client_usage(period, rows)
             self.dpi = normalize_dpi(self.mock.dpi()) if self.mock else await self.client.client_dpi()
             self.optional["client_usage"] = None
@@ -313,10 +316,14 @@ class Collector:
 
     def _track_wan_ip(self, snap: dict, ts: int) -> None:
         """Publiek IP-adres gewijzigd? Op de tijdlijn, en een melding die een dag blijft staan."""
-        ip = (snap.get("wan") or {}).get("wan_ip") or ""
+        wan = snap.get("wan") or {}
+        ip = wan.get("public_ip") or wan.get("wan_ip") or ""   # achter een modem (dubbele NAT) het adres van buiten
         if not ip:
             return
         kv = self.db.get_kv("wan_ip") or {}
+        if kv.get("ip") and kv["ip"] != ip and not vulnscan.public_address(kv["ip"]) and vulnscan.public_address(ip):
+            kv = {"ip": ip}      # Sonar volgde tot nu toe het privéadres achter het modem: geen wijziging, alleen bijwerken
+            self.db.set_kv("wan_ip", kv)
         if kv.get("ip") and kv["ip"] != ip:
             kv = {"ip": ip, "old": kv["ip"], "changed": ts}
             self.db.add_events([{"ts": ts, "kind": "wan_ip", "entity_type": "wan", "entity_id": "wan",
@@ -720,7 +727,8 @@ class Collector:
                 else:
                     if self.client.source not in ("legacy-key", "legacy-login"):
                         return
-                    rows = await self.client.usage(period, now - days * 86400, now)
+                    have = {r["ts"] for r in self.db.usage(period, now - days * 86400)}
+                    rows = await self.client.usage(period, now - days * 86400, now, have)
                 self.db.store_usage(period, rows)
             self.optional["usage"] = None
         except Exception as e:  # noqa: BLE001 – optioneel
@@ -728,50 +736,109 @@ class Collector:
             self.optional["usage"] = str(e)
 
     # ---------------------------------------------------------------- tick
+    async def _step(self, name: str, fn, *args) -> None:
+        """Een bijzaak van de meting. Gaat die mis, dan gaat de rest gewoon door: de fout komt in het log en als
+        melding op het dashboard, in plaats van dat het hele dashboard stilvalt."""
+        try:
+            r = fn(*args)
+            if asyncio.iscoroutine(r):
+                await r
+            self.step_errors.pop(name, None)
+        except Exception as e:  # noqa: BLE001 – bewust alles: een fout in een bijzaak mag de meting niet stoppen
+            if isinstance(e, (httpx.HTTPError, ControllerError)):   # de controller haperde bij deze stap: geen fout in Sonar
+                log.warning("Onderdeel '%s': %s", name, str(e) or type(e).__name__)
+                self.step_errors.pop(name, None)
+                return
+            if name not in self.step_errors:
+                log.exception("Onderdeel '%s' van de meting mislukt", name)
+            self.step_errors[name] = f"{type(e).__name__}: {e}"[:200]
+
+    def _evaluate(self, snap: dict, ts: int) -> list[dict]:
+        """Alle controles, in beide talen (zodat wisselen van taal direct werkt en ook opgeloste meldingen meegaan).
+        Draait in een eigen thread: het doorrekenen kost tijd en mag het dashboard niet laten wachten. De tweede taal
+        hergebruikt de antwoorden van de database."""
+        with self.db.memo():
+            tr = i18n.both(lambda: rules.evaluate(snap, self.db, self.s.thresholds, ts))
+        return i18n.merge_issues(tr["nl"], tr["en"])
+
+    def _keep_failed(self, issues: list[dict], snap: dict) -> list[dict]:
+        """Mislukte een controle, dan blijven de meldingen staan die die controle de vorige keer gaf. Anders zouden ze
+        als 'opgelost' verdwijnen en terugkomen zodra de controle weer werkt."""
+        failed = set(snap.get("rule_errors") or {})
+        if not failed:
+            return issues
+        keys = {i["key"] for i in issues}
+        return issues + [i for i in (self.latest or {}).get("issues") or [] if i.get("src") in failed and i["key"] not in keys]
+
     async def tick(self, ts: int | None = None, dt: float | None = None) -> dict:
         ts = int(ts or time.time())
         if self.mock:
             self.mock.now = ts
-        snap = await self._fetch(dt or self.s.poll_seconds)
+        try:
+            snap = await self._fetch(dt or self.s.poll_seconds)
+        except ControllerError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if controller_side(e):      # uitlezen lukt niet: dat is de controller, geen fout in Sonar
+                raise ControllerError(explain_errors([e])) from e
+            raise
         snap["ts"] = ts
         events = self._enrich(snap)
         self.db.store(snap, events)
-        self.db.register_clients(snap["clients"], ts)
-        self._track("fp_devices", changes.device_fingerprint(snap["devices"]), ts)
-        await self._expire_pauses(ts)
-        await self._collect_ips(ts, dt or self.s.poll_seconds)
-        await self._collect_flows(ts, dt or self.s.poll_seconds)
-        await self._collect_config(ts)
-        await self._collect_insights(ts)
-        await self._apply_schedules(ts)
-        self._track_wan_ip(snap, ts)
+        self.prev = snap      # meteen: mislukt er hierna iets, dan komen dezelfde gebeurtenissen niet elke ronde terug
+        seconds = dt or self.s.poll_seconds
+        await self._step("clients", self.db.register_clients, snap["clients"], ts)
+        await self._step("changes", lambda: self._track("fp_devices", changes.device_fingerprint(snap["devices"]), ts))
+        await self._step("pauses", self._expire_pauses, ts)
+        await self._step("ips", self._collect_ips, ts, seconds)
+        await self._step("flows", self._collect_flows, ts, seconds)
+        await self._step("config", self._collect_config, ts)
+        await self._step("insights", self._collect_insights, ts)
+        await self._step("schedules", self._apply_schedules, ts)
+        await self._step("wan_ip", self._track_wan_ip, snap, ts)
+        snap.setdefault("wan_ip_change", None)
         snap["config"] = self.config
-        snap["insights"] = self.insights_for_rules(snap)
+        snap["insights"] = dict(self.insights)
+        await self._step("advisory_match", lambda: snap.update(insights=self.insights_for_rules(snap)))
         snap["bufferbloat"] = next((b for b in self.bloat_history[-1:] if ts - b["ts"] < 14 * 86400), None)
         if not self.mock or ts >= time.time() - 120:   # demo: alleen bij echte metingen, niet tijdens het vullen
-            await self.sync_speedtests()
-            await self.sync_usage()
-        await self.sync_client_usage()       # zelf elk uur (wandklok), dus ook tijdens het vullen van de demo maar één keer
-        await self._collect_advisories(ts)
-        await self.vuln.tick(snap, ts)
-        await self.adguard.tick(snap, ts)
-        snap["adguard"] = self.adguard.for_rules()
-        await self.collect_backups()
-        snap["backups"] = backups.summary(self.s.data_dir, self.s.backup_daily) if self.backup_status["checked"] else None
-        # In beide talen, zodat wisselen van taal direct werkt en ook opgeloste meldingen meegaan.
-        tr = i18n.both(lambda: rules.evaluate(snap, self.db, self.s.thresholds, ts))
-        issues = i18n.merge_issues(tr["nl"], tr["en"])
+            await self._step("speedtests", self.sync_speedtests)
+            await self._step("usage", self.sync_usage)
+        await self._step("client_usage", self.sync_client_usage)   # zelf elk uur (wandklok), dus ook tijdens het vullen van de demo maar één keer
+        await self._step("advisories", self._collect_advisories, ts)
+        await self._step("vulnscan", self.vuln.tick, snap, ts)
+        await self._step("dns_filter", self.adguard.tick, snap, ts)
+        snap["adguard"] = None
+        await self._step("dns_filter_state", lambda: snap.update(adguard=self.adguard.for_rules()))
+        await self._step("backups", self.collect_backups)
+        snap["backups"] = None
+        if self.backup_status["checked"]:
+            await self._step("backup_summary", lambda: snap.update(backups=backups.summary(self.s.data_dir, self.s.backup_daily)))
+        snap["step_errors"] = {k: v for k, v in self.step_errors.items() if k != "rules"}
+        try:
+            issues = self._keep_failed(await asyncio.to_thread(self._evaluate, snap, ts), snap)
+            self.step_errors.pop("rules", None)
+        except Exception as e:  # noqa: BLE001 – de controles zelf liepen vast: de vorige meldingen blijven staan
+            if "rules" not in self.step_errors:
+                log.exception("De controles zijn deze ronde mislukt; de vorige meldingen blijven staan")
+            self.step_errors["rules"] = err = f"{type(e).__name__}: {e}"[:200]
+            tr = i18n.both(lambda: rules.self_check([], {"rules": err}))
+            issues = [i for i in (self.latest or {}).get("issues") or [] if i["key"] != "sonar_check:rules"]
+            issues += i18n.merge_issues(tr["nl"], tr["en"])
+        snap["step_errors"] = dict(self.step_errors)
         self.db.sync_issues(issues, ts)
         snap["issues"] = issues
         self.apply_mutes(snap, ts)
-        healed = channels.heal_refused(self.db, snap)
-        if healed:
-            log.info("Kanalen: %s staat toch op het eerder geweigerde kanaal; telt weer mee", ", ".join(healed))
-        self.prev = snap
+        await self._step("channels", self._heal_channels, snap)
         self.latest = snap
         self.last_ok = ts
         self.last_error = None
         return snap
+
+    def _heal_channels(self, snap: dict) -> None:
+        healed = channels.heal_refused(self.db, snap)
+        if healed:
+            log.info("Kanalen: %s staat toch op het eerder geweigerde kanaal; telt weer mee", ", ".join(healed))
 
     def insights_for_rules(self, snap: dict) -> dict:
         si = self.sysinfo or {}
@@ -815,6 +882,12 @@ class Collector:
         # De laatste tick schrijft 'latest' weg zodat het dashboard direct data heeft.
         self.db.set_kv("latest", self.latest)
 
+    def _purge(self) -> None:
+        now = int(time.time())
+        self.db.purge(now - self.s.retention_days * 86400)
+        self.db.purge_flows(now - FLOW_HOURS * 3600)
+        self.adguard.purge(now, self.s.retention_days)
+
     async def run(self) -> None:
         last_purge = 0
         self.ha.start()
@@ -824,14 +897,16 @@ class Collector:
                 self.db.set_kv("latest", self.latest)
                 self.ha.publish_state()
                 if time.time() - last_purge > 3600:
-                    self.db.purge(int(time.time()) - self.s.retention_days * 86400)
-                    self.db.purge_flows(int(time.time()) - FLOW_HOURS * 3600)
-                    self.adguard.purge(int(time.time()), self.s.retention_days)
                     last_purge = time.time()
-            except Exception as e:  # noqa: BLE001 – collector mag niet stoppen
+                    await asyncio.to_thread(self._purge)     # kan op een grote database even duren
+            except ControllerError as e:
                 self.last_error = str(e)
-                log.exception("Poll mislukt")
+                log.warning("Meting mislukt: %s", e)
                 await self.notifier.collector_error(str(e), time.time())
+            except Exception as e:  # noqa: BLE001 – collector mag niet stoppen
+                self.last_error = L(f"Interne fout in Sonar: {type(e).__name__}: {e}", f"Internal error in Sonar: {type(e).__name__}: {e}")
+                log.exception("Meting mislukt door een fout in Sonar")
+                await self.notifier.collector_error(str(e), time.time(), internal=True)
             else:
                 try:
                     await self.notifier.process(snap, snap["ts"])

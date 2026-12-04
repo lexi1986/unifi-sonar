@@ -2,6 +2,22 @@
 
 All notable changes to UniFi Sonar. Versions follow [semantic versioning](https://semver.org).
 
+## 1.18.0 – 2026-12-04
+
+### Changed
+- **One failing part no longer stops the whole dashboard.** Every check and every side task of a poll (schedules, vulnerability check, DNS filter, usage, backups) now runs on its own. If one hits a bug, the rest carries on and the dashboard keeps updating; before, a single error (such as the channel `auto` in 1.16.1) left the dashboard without readings. Sonar shows the failing part as an issue, and the issues that part raised earlier stay as they were instead of flapping to resolved.
+- **The dashboard no longer freezes during a poll.** Working out the issues blocked the server for a moment every minute (about 1.6 s on a network with 9 devices and 70 clients, growing with history). The checks now run next to the web server, reuse the database answers for the second language, and read only the recent rows instead of whole tables.
+- **Ports without a link are no longer stored every minute.** They made up most of the port history and were never used. The database stops growing by those rows; existing ones disappear with the normal retention.
+- **Plain connection errors.** When the controller can't be read, Sonar now says why in normal words (the key is rejected, the controller doesn't answer, it is restarting) instead of a raw technical error, and a notification about a bug in Sonar no longer claims the controller is unreachable.
+- Tests run automatically on GitHub for every push.
+
+### Fixed
+- **One hiccup no longer puts Sonar on the limited API for five minutes.** A single failed call to the extended UniFi API made Sonar fall back to the official API, which has no signal, channels or utilisation. That left a gap in the radio history, and the timeline showed every device as "updated to" a firmware version, because the two APIs write the version differently. Sonar now only falls back after three failed polls in a row, and a change of source is no longer seen as a firmware update.
+- **Network 11: usage is filled in after Sonar was off.** Sonar only fetched today and yesterday (per device: the last three hours), so days were lost if it was off longer. It now fetches what is missing, up to a week back for days and 48 hours for hours; that is how far back UniFi still gives exact figures.
+- **Network 11: the month total is the sum of its days.** Over a long period UniFi also counts hours from before that period, which made the running month too high. If Sonar has every day of a month, their sum is the month total; an inflated month is corrected.
+- **"Public IP address changed" behind a provider modem** now follows your real public address instead of the private address between modem and gateway.
+- The demo no longer loses its recent internet outage around midnight (which also made two tests fail at that hour).
+
 ## 1.17.0 – 2026-12-04
 
 ### Added

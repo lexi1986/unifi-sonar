@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ipaddress
+import json
 import logging
 import re
 import socket
@@ -535,18 +536,37 @@ def _hour_start(ts: int) -> int:
     return int(time.mktime((t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, 0, 0, 0, 0, -1)))
 
 
-def usage_windows(period: str, now: int) -> list[tuple[int, int]]:
-    """De lopende en de vorige periode (lokale tijd), als (begin, eind). De vorige erbij zodat die na middernacht,
-    het hele uur of de maandwissel nog compleet wordt."""
-    if period == "hour":
-        cur = _hour_start(now)
-        starts = [cur, _hour_start(cur - 1), _hour_start(_hour_start(cur - 1) - 1)]
-        return [(a, b) for a, b in zip(starts, [now, cur, _hour_start(cur - 1)])]
-    if period == "day":
-        cur = _midnight(now)
-        return [(cur, now), (_midnight(cur - 1), cur)]
-    cur = _month_start(now)
-    return [(cur, now), (_month_start(cur - 1), cur)]
+V2_BACK = {"hour": 48, "day": 7}   # zo ver terug geeft Network 11 nog exacte uren en dagen (daarna blokken van 8 uur)
+
+
+def usage_windows(period: str, now: int, back: int | None = None) -> list[tuple[int, int]]:
+    """De lopende periode en 'back' periodes ervoor (lokale tijd), nieuwste eerst, als (begin, eind). Standaard de
+    lopende en de vorige (bij uren de vorige twee), zodat die na middernacht of het hele uur nog compleet wordt."""
+    start = {"hour": _hour_start, "day": _midnight, "month": _month_start}[period]
+    back = (2 if period == "hour" else 1) if back is None else back
+    out, cur, end = [], start(now), now
+    for _ in range(back + 1):
+        out.append((cur, end))
+        cur, end = start(cur - 1), cur
+    return out
+
+
+def _v2_windows(period: str, since_s: int, until_s: int, have: set[int] | None) -> list[tuple[int, int, bool]]:
+    """Welke vensters op te halen: de lopende en de vorige altijd; oudere alleen als Sonar ze nog niet heeft (na een
+    tijd uit staan). Het derde veld zegt of het venster zo'n aanvulling is."""
+    wins = usage_windows(period, min(until_s, int(time.time())), V2_BACK[period] if have is not None else None)
+    keep = 3 if period == "hour" else 2
+    out, gap = [], False
+    for i, (a, b) in enumerate(wins):
+        if b <= since_s:
+            break
+        if i < keep or a not in have:
+            out.append((a, b, i >= keep))
+            gap = gap or i >= keep
+        elif gap:      # de eerste periode vóór een gat: die liep nog toen Sonar stopte en staat dus te laag
+            out.append((a, b, True))
+            gap = False
+    return out
 
 
 def normalize_wan_activity(d: dict) -> dict | None:
@@ -708,6 +728,43 @@ def normalize_integration(devices: list[dict], stats: dict[str, dict], clients: 
 # --------------------------------------------------------------------------- client
 
 RICH_RETRY_SECONDS = 300
+RICH_FAILS_BEFORE_FALLBACK = 3   # zo vaak achter elkaar moet de uitgebreide API mislukken voordat de beperkte invalt
+
+
+class ControllerError(RuntimeError):
+    """De controller is niet uit te lezen (weg, weigert de sleutel, of geeft fouten)."""
+
+
+def controller_side(e: Exception) -> bool:
+    """Ligt deze fout aan de controller of de verbinding ernaartoe (en niet aan een fout in Sonar zelf)?"""
+    return isinstance(e, (httpx.HTTPError, httpx.InvalidURL, json.JSONDecodeError, OSError, ControllerError))
+
+
+def explain_errors(errors: list[Exception]) -> str:
+    """Waarom de controller niet uit te lezen is, in gewone woorden (voor het dashboard en de melding)."""
+    codes = {e.response.status_code for e in errors if isinstance(e, httpx.HTTPStatusError)}
+    if errors and all(isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (401, 403) for e in errors):
+        return L("UniFi weigert de API-key of het account. Maak in UniFi een nieuwe API-key aan (Instellingen → Control Plane → "
+                 "Integrations) en vul die in onder Instellingen → Koppeling wijzigen.",
+                 "UniFi rejects the API key or the account. Create a new API key in UniFi (Settings → Control Plane → "
+                 "Integrations) and enter it under Settings → Change connection.")
+    if any(isinstance(e, httpx.TimeoutException) for e in errors):
+        return L("De controller reageert niet op tijd. Meestal is UniFi even druk of aan het herstarten; Sonar probeert het opnieuw.",
+                 "The controller doesn't answer in time. Usually UniFi is busy or restarting; Sonar will try again.")
+    if any(isinstance(e, httpx.TransportError) for e in errors):
+        return L("Sonar krijgt geen verbinding met de controller. Staat hij aan, en klopt het adres onder Instellingen → Koppeling?",
+                 "Sonar can't connect to the controller. Is it on, and is the address under Settings → Connection right?")
+    if codes & {500, 502, 503, 504}:
+        return L(f"De controller geeft een serverfout ({min(codes & {500, 502, 503, 504})}). Meestal is UniFi aan het (her)starten; "
+                 "Sonar probeert het opnieuw.",
+                 f"The controller returns a server error ({min(codes & {500, 502, 503, 504})}). Usually UniFi is (re)starting; "
+                 "Sonar will try again.")
+    if any(isinstance(e, json.JSONDecodeError) for e in errors):   # geen (volledige) JSON
+        return L("De controller gaf een onvolledig antwoord. Meestal is UniFi aan het (her)starten; Sonar probeert het opnieuw.",
+                 "The controller gave an incomplete answer. Usually UniFi is (re)starting; Sonar will try again.")
+    last = errors[-1] if errors else None
+    text = (str(last).split("\nFor more information", 1)[0] or type(last).__name__) if last else "?"
+    return L(f"De controller is niet uit te lezen: {text[:200]}", f"The controller can't be read: {text[:200]}")
 
 
 def fetch_cert(url: str, timeout: float = 6) -> str:
@@ -758,6 +815,7 @@ class UnifiClient:
         self.http = self._new_http()
         self.source: str | None = None   # "legacy-key", "legacy-login" of "integration"
         self._retry_rich_at = 0.0        # wanneer we vanaf de beperkte bron weer de rijkere proberen
+        self._rich_fails = 0             # hoe vaak de uitgebreide API nu achter elkaar mislukte
         self._logged_in = False
         self._csrf: str | None = None
         self._site_id: str | None = None
@@ -924,8 +982,9 @@ class UnifiClient:
                                 params={"start": since_s * 1000, "end": until_s * 1000}, headers=self._write_headers())
         return normalize_speedtests_v2(r.json().get("data", [])) if r.status_code == 200 else []
 
-    async def usage(self, period: str, since_s: int, until_s: int) -> list[dict]:
-        """Internetverbruik per dag of maand (stat/report/daily.site, monthly.site), alle WAN-poorten samen."""
+    async def usage(self, period: str, since_s: int, until_s: int, have: set[int] | None = None) -> list[dict]:
+        """Internetverbruik per dag of maand (stat/report/daily.site, monthly.site), alle WAN-poorten samen. 'have' = de
+        periodes die Sonar al bewaart; op Network 11 worden ontbrekende dagen daarmee aangevuld."""
         self._legacy_only()
         report = {"day": "daily", "month": "monthly"}[period]
         r = await self.http.post(f"/proxy/network/api/s/{self.s.site}/stat/report/{report}.site",
@@ -934,15 +993,16 @@ class UnifiClient:
                                        "start": since_s * 1000, "end": until_s * 1000})
         r.raise_for_status()
         rows = normalize_usage(r.json().get("data", []))
-        return rows or await self._usage_v2(period, since_s, until_s)
+        return rows or await self._usage_v2(period, since_s, until_s, have)
 
-    async def _usage_v2(self, period: str, since_s: int, until_s: int) -> list[dict]:
+    async def _usage_v2(self, period: str, since_s: int, until_s: int, have: set[int] | None = None) -> list[dict]:
         """Network 11 vult stat/report niet meer (de statistieken staan sinds de overstap naar PostgreSQL ergens
-        anders). Dan het WAN-totaal uit het nieuwe dashboard, voor de lopende en de vorige dag of maand."""
+        anders). Dan het WAN-totaal per dag uit het nieuwe dashboard. Maanden haalt Sonar daar niet op: over een lang
+        venster telt UniFi uren van vóór het venster mee; de database telt de dagen zelf op tot een maand."""
+        if period != "day":
+            return []
         out = []
-        for a, b in usage_windows(period, min(until_s, int(time.time()))):
-            if b <= since_s:
-                continue
+        for a, b, fill in _v2_windows(period, since_s, until_s, have):
             r = await self.http.get(f"/proxy/network/v2/api/site/{self.s.site}/aggregated-dashboard",
                                     params={"widgets": "wan_activity", "start": a * 1000, "end": b * 1000}, headers=self._write_headers())
             if r.status_code != 200:
@@ -950,6 +1010,8 @@ class UnifiClient:
             tot = normalize_wan_activity(r.json())
             if tot:
                 out.append({"ts": a, **tot})
+            elif fill:
+                break      # verder terug heeft UniFi niets (van vóór de installatie of de overstap)
         return sorted(out, key=lambda x: x["ts"])
 
     # ----------------------------------------------------------- inzichten (alleen lezen)
@@ -975,8 +1037,8 @@ class UnifiClient:
                 log.info("%s: %s", path, e)
         return out
 
-    async def client_usage(self, period: str, since_s: int, until_s: int) -> list[dict]:
-        """Verkeer per apparaat per uur of per dag."""
+    async def client_usage(self, period: str, since_s: int, until_s: int, have: set[int] | None = None) -> list[dict]:
+        """Verkeer per apparaat per uur of per dag. 'have': zie usage()."""
         self._legacy_only()
         report = {"hour": "hourly", "day": "daily"}[period]
         r = await self.http.post(f"/proxy/network/api/s/{self.s.site}/stat/report/{report}.user",
@@ -984,19 +1046,21 @@ class UnifiClient:
                                  json={"attrs": ["rx_bytes", "tx_bytes", "time", "user"], "start": since_s * 1000, "end": until_s * 1000})
         r.raise_for_status()
         rows = normalize_client_usage(r.json().get("data", []))
-        return rows or await self._client_usage_v2(period, since_s, until_s)
+        return rows or await self._client_usage_v2(period, since_s, until_s, have)
 
-    async def _client_usage_v2(self, period: str, since_s: int, until_s: int) -> list[dict]:
-        """Network 11: verkeer per apparaat uit v2 traffic, per venster (de lopende en vorige uren of dagen)."""
+    async def _client_usage_v2(self, period: str, since_s: int, until_s: int, have: set[int] | None = None) -> list[dict]:
+        """Network 11: verkeer per apparaat uit v2 traffic, per venster (de lopende en vorige uren of dagen, plus wat
+        Sonar mist)."""
         out: list[dict] = []
-        for a, b in usage_windows(period, min(until_s, int(time.time()))):
-            if b <= since_s:
-                continue
+        for a, b, fill in _v2_windows(period, since_s, until_s, have):
             r = await self.http.get(f"/proxy/network/v2/api/site/{self.s.site}/traffic",
                                     params={"start": a * 1000, "end": b * 1000, "includeUnidentified": "true"}, headers=self._write_headers())
             if r.status_code != 200:
                 break
-            out += normalize_traffic(r.json(), a)
+            rows = normalize_traffic(r.json(), a)
+            if not rows and fill:
+                break
+            out += rows
         return out
 
     # ------------------------------------------------------------------ backups
@@ -1171,12 +1235,18 @@ class UnifiClient:
             order = [*rich, "integration"]
             self._retry_rich_at = time.monotonic() + RICH_RETRY_SECONDS
         last_err: Exception | None = None
+        tried: list[Exception] = []
+        was_rich = self.source in rich
         for src in order:
             if src == "legacy-key" and not self.s.api_key:
                 continue
             if src == "legacy-login" and not self.s.username:
                 continue
             if src == "integration" and not self.s.api_key:
+                continue
+            if src == "integration" and was_rich and self._rich_fails + 1 < RICH_FAILS_BEFORE_FALLBACK:
+                # Eén hapering van de uitgebreide API is geen reden om vijf minuten op de beperkte te draaien (zonder
+                # signaal, kanalen en bezetting): deze ronde overslaan en de volgende opnieuw proberen.
                 continue
             try:
                 data = await (self._fetch_integration() if src == "integration"
@@ -1185,14 +1255,24 @@ class UnifiClient:
                     log.info("UniFi-bron: %s", src)
                     if src == "integration":
                         self._retry_rich_at = time.monotonic() + RICH_RETRY_SECONDS
+                if src in rich:
+                    self._rich_fails = 0
                 self.source = src
                 data["source"] = src
                 return data
             except Exception as e:  # noqa: BLE001 – volgende bron proberen
-                log.log(logging.INFO if retrying and src in rich else logging.WARNING, "Bron %s mislukt: %s", src, e)
+                log.log(logging.INFO if retrying and src in rich else logging.WARNING, "Bron %s mislukt: %s", src,
+                        str(e) or type(e).__name__)
                 self.errors[src] = e
                 last_err = e
+                tried.append(e)
+        if was_rich:
+            self._rich_fails += 1
         if last_err and certificate_changed(last_err) and not self.s.verify_tls:
             raise RuntimeError(L("Het certificaat van de controller is veranderd. Controleer en bevestig het onder Instellingen → Toegang.",
                                  "The controller's certificate has changed. Check and confirm it under Settings → Access."))
-        raise RuntimeError(L(f"Geen enkele UniFi-bron werkt: {last_err}", f"No UniFi source works: {last_err}"))
+        bugs = [e for e in tried if not controller_side(e)]
+        if bugs:     # het antwoord kwam binnen, maar Sonar struikelde erover: dat is geen storing van de controller
+            raise RuntimeError(L(f"Sonar kon het antwoord van de controller niet verwerken ({type(bugs[-1]).__name__}: {bugs[-1]})",
+                                 f"Sonar couldn't process the controller's answer ({type(bugs[-1]).__name__}: {bugs[-1]})")) from bugs[-1]
+        raise ControllerError(explain_errors(tried))

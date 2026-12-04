@@ -6,11 +6,14 @@ van naar één meting, zodat een enkele uitschieter geen alarm geeft.
 """
 from __future__ import annotations
 
+import logging
 import time
 
 from . import rules_extra, segments
 from .config import Thresholds
 from .i18n import L
+
+log = logging.getLogger(__name__)
 
 WINDOW = 15 * 60
 HOUR = 3600
@@ -411,23 +414,73 @@ def evaluate(snap: dict, db, th: Thresholds, ts: int) -> list[dict]:
                           "ips_blocks", len(evs), 1, None, c["mac"] if c else None,
                           max(e["ts"] for e in evs)))
 
-    _new_devices(out, snap, db, ts, name)
-    _speedtest_check(out, db, ts, gw)
+    for i in out:
+        i["src"] = "core"
+    failed: dict[str, str] = snap.setdefault("rule_errors", {})
+
+    def run(src: str, fn, *args) -> None:
+        guarded(out, failed, src, fn, *args)
+
+    run("new_devices", _new_devices, out, snap, db, ts, name)
+    run("speedtest", _speedtest_check, out, db, ts, gw)
     cfg = snap.get("config") or {}
-    _sticky_after_restart(out, snap, db, th, ts, name)
-    _sticky_general(out, snap, db, th, ts, name)
-    _group_coverage(out, snap, name)
-    _controller_quiet(out, snap)
+    run("sticky_restart", _sticky_after_restart, out, snap, db, th, ts, name)
+    run("sticky", _sticky_general, out, snap, db, th, ts, name)
+    run("coverage", _group_coverage, out, snap, name)
+    run("controller_quiet", _controller_quiet, out, snap)
     if cfg.get("wlans") is not None:
-        _config_checks(out, snap, cfg, name)
+        run("config", _config_checks, out, snap, cfg, name)
     if cfg.get("forwards") is not None:
-        _exposure_checks(out, snap, cfg, db, ts, ignores)
+        run("exposure", _exposure_checks, out, snap, cfg, db, ts, ignores)
     if cfg.get("vpn") is not None:
-        _vpn_checks(out, cfg, db, ts)
+        run("vpn", _vpn_checks, out, cfg, db, ts)
     if cfg.get("segments"):
-        _segment_checks(out, snap, cfg["segments"], name)
-    rules_extra.run_all(out, snap, db, ts, _issue)
+        run("segments", _segment_checks, out, snap, cfg["segments"], name)
+    rules_extra.run_all(out, snap, db, ts, _issue, run)
+    _self_check(out, snap, failed)
     out.sort(key=lambda i: (SEVERITY_ORDER[i["severity"]], i["category"], i["title"]))
+    return out
+
+
+_logged: dict[str, str] = {}    # per controle de fout die al in het log staat
+
+
+def guarded(out: list[dict], failed: dict[str, str], src: str, fn, *args) -> None:
+    """Eén controle draaien. Loopt die vast, dan vervallen alleen zijn eigen (halve) meldingen en gaat de rest door;
+    de verzamelaar laat de meldingen van de vorige keer dan staan. Elke melding onthoudt van welke controle hij komt."""
+    n = len(out)
+    try:
+        fn(*args)
+    except Exception as e:  # noqa: BLE001 – bewust alles: één kapotte controle mag het dashboard niet blind maken
+        del out[n:]
+        failed[src] = msg = f"{type(e).__name__}: {e}"[:200]
+        if _logged.get(src) != msg:        # de traceback één keer, niet elke minuut opnieuw
+            _logged[src] = msg
+            log.exception("Controle '%s' mislukt", src)
+    else:
+        _logged.pop(src, None)
+        for i in out[n:]:
+            i.setdefault("src", src)
+
+
+def _self_check(out: list[dict], snap: dict, failed: dict[str, str]) -> None:
+    """Sonar meldt het zelf als een van zijn eigen onderdelen vastloopt, zodat je het ziet en kunt doorgeven."""
+    self_check(out, {**(snap.get("step_errors") or {}), **failed})
+
+
+def self_check(out: list[dict], broken: dict[str, str]) -> list[dict]:
+    for src, err in sorted(broken.items()):
+        out.append(_issue(f"sonar_check:{src}", "warning", "config", "controller", f"sonar_check:{src}",
+                          L(f"Sonar kan één onderdeel niet uitvoeren ({src})", f"Sonar can't run one of its parts ({src})"),
+                          L(f"Dit onderdeel liep vast op een fout in Sonar zelf: {err}. De rest van het dashboard werkt gewoon door; "
+                            "meldingen van dit onderdeel blijven staan zoals ze waren.",
+                            f"This part hit an error in Sonar itself: {err}. The rest of the dashboard keeps working; "
+                            "issues from this part stay as they were."),
+                          L("Dit is een fout in Sonar, niet in je netwerk. Werk bij naar de nieuwste versie (typ 'update' op de "
+                            "Sonar-machine). Blijft het staan, meld het dan met de debuginfo onder Instellingen → Probleemoplossing.",
+                            "This is a bug in Sonar, not in your network. Update to the latest version (type 'update' on the Sonar "
+                            "machine). If it stays, report it with the debug info under Settings → Troubleshooting.")))
+        out[-1]["src"] = "self_check"
     return out
 
 

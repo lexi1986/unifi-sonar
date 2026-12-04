@@ -634,26 +634,28 @@ def backup_stale(out: list[dict], snap: dict, issue, gw) -> None:
                        "UniFi? You can see that in UniFi under Settings → System → Backups."), device_mac=gw))
 
 
-def run_all(out: list[dict], snap: dict, db, ts: int, issue) -> None:
+def run_all(out: list[dict], snap: dict, db, ts: int, issue, run=None) -> None:
+    """Alle extra controles. 'run' (uit rules.evaluate) draait elke controle apart, zodat één fout de rest niet raakt."""
+    run = run or (lambda src, fn, *args: fn(*args))
     gw = next((d["mac"] for d in snap["devices"] if d["type"] == "gateway"), None)
     ins = snap.get("insights") or {}
-    dns_leaks(out, snap, db, ts, issue)
-    wan_outages(out, db, ts, issue, gw)
+    run("dns_leaks", dns_leaks, out, snap, db, ts, issue)
+    run("wan_outages", wan_outages, out, db, ts, issue, gw)
     seg = (snap.get("config") or {}).get("segments")
     if seg:
-        firewall_audit(out, seg, issue)
-    connect_failures(out, ins, issue)
-    anomalies(out, snap, ins, ts, issue)
-    quieter_channel(out, snap, ins, issue, db, ts)
-    channel_advice(out, snap, ins, db, ts)
-    advisory_issues(out, ins, issue)
-    vuln_issue(out, ins, issue)
-    public_ip(out, snap, issue, gw)
-    bufferbloat(out, snap, issue, gw)
-    backup_stale(out, snap, issue, gw)
-    quarantined(out, db, issue)
+        run("firewall", firewall_audit, out, seg, issue)
+    run("connect_failures", connect_failures, out, ins, issue)
+    run("anomalies", anomalies, out, snap, ins, ts, issue)
+    run("quieter_channel", quieter_channel, out, snap, ins, issue, db, ts)
+    run("channel_advice", channel_advice, out, snap, ins, db, ts)
+    run("advisories", advisory_issues, out, ins, issue)
+    run("vuln", vuln_issue, out, ins, issue)
+    run("public_ip", public_ip, out, snap, issue, gw)
+    run("bufferbloat", bufferbloat, out, snap, issue, gw)
+    run("backup", backup_stale, out, snap, issue, gw)
+    run("quarantine", quarantined, out, db, issue)
     from . import adguard
-    adguard.issues(out, snap, db, ts, issue)
+    run("dns_filter", adguard.issues, out, snap, db, ts, issue)
 
 
 def quarantined(out: list[dict], db, issue) -> None:

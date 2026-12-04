@@ -248,8 +248,8 @@ class Notifier:
                                     "text": "\n".join(lines), "url": self._link("issues"),
                                     "data": {"health": h, "keys": [i["key"] for i in top]}})
 
-    async def collector_error(self, error: str, ts: float) -> None:
-        """Lukt meten niet meer (controller weg), dan na een paar minuten één melding."""
+    async def collector_error(self, error: str, ts: float, internal: bool = False) -> None:
+        """Lukt meten niet meer (controller weg, of een fout in Sonar zelf), dan na een paar minuten één melding."""
         if self._down_since is None:
             self._down_since = ts
         if self._down_sent or ts - self._down_since < CONTROLLER_DOWN_AFTER:
@@ -257,7 +257,8 @@ class Notifier:
         self._down_sent = True
         await self._broadcast(config(self.s), {
             "event": "controller_down", "severity": "critical",
-            "title": L("UniFi Sonar kan de controller niet bereiken", "UniFi Sonar cannot reach the controller"),
+            "title": (L("UniFi Sonar loopt vast op een interne fout", "UniFi Sonar is stuck on an internal error") if internal
+                      else L("UniFi Sonar kan de controller niet uitlezen", "UniFi Sonar cannot read the controller")),
             "text": L(f"Al {round((ts - self._down_since) / 60)} minuten geen meting. Laatste fout: {error[:300]}",
                       f"No reading for {round((ts - self._down_since) / 60)} minutes. Last error: {error[:300]}"),
             "url": self._link()})
