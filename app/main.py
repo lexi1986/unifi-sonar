@@ -208,6 +208,9 @@ LOCAL_SUFFIXES = (".local", ".lan", ".home", ".internal", ".home.arpa", ".locald
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 
 
+HOST_HEADER_RE = re.compile(r"^(\[[0-9a-f:.]+\](:\d{1,5})?|[a-z0-9_.:-]+)$")   # naam of IP-adres, met of zonder poort
+
+
 def _hostname(host: str) -> str:
     host = (host or "").strip().lower()
     if host.startswith("["):
@@ -221,6 +224,8 @@ def env_hosts() -> set[str]:
 
 def host_allowed(host: str) -> bool:
     """Bescherming tegen DNS-rebinding: alleen IP-adressen, lokale namen en zelf opgegeven hostnamen."""
+    if not HOST_HEADER_RE.match((host or "").strip().lower()):
+        return False      # een ?, # of / hoort niet in een hostnaam en is een poging om het pad te vervalsen
     h = _hostname(host).rstrip(".")
     if not h:
         return False
@@ -263,7 +268,9 @@ async def guard(request: Request, call_next):
                 origin and origin != "null" and urlsplit(origin).netloc.lower() != host.lower()):
             return JSONResponse({"detail": L("Verzoek van een andere website geweigerd.",
                                              "Request from another website refused.")}, 403)
-    path, token = request.url.path, request.cookies.get(auth_mod.COOKIE)
+    # Het pad zoals de server het ontving en zoals de routes het zien, niet request.url: dat wordt mede uit de Host-kop
+    # opgebouwd, en met een vervalste kop was de inlog zo te omzeilen (CVE-2026-48710).
+    path, token = request.scope["path"], request.cookies.get(auth_mod.COOKIE)
     locked = auth_mod.enabled(rt.settings.auth)
     must_setup = not locked and _login_required(rt.settings)
     if path.startswith("/api/") and path not in AUTH_OPEN and (must_setup or (locked and not auth_mod.token_valid(rt.settings.auth, token))):

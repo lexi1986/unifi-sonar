@@ -2,6 +2,12 @@
 
 All notable changes to UniFi Sonar. Versions follow [semantic versioning](https://semver.org).
 
+## 1.19.1 – 2026-12-21
+
+### Security
+- **Please update.** Anyone who could reach Sonar on your network could skip the login by sending a forged Host header, and read your network overview or call other parts of the API. The cause is a vulnerability in Starlette, the web framework Sonar uses (CVE-2026-48710). Starlette and FastAPI are updated, which also fixes six other known vulnerabilities in Starlette.
+- Sonar's own login check no longer relies on that part of the framework, and requests with an invalid Host header are refused.
+
 ## 1.19.0 – 2026-12-04
 
 ### Added

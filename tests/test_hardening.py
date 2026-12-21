@@ -261,3 +261,25 @@ def test_credentials_rejected_needs_a_clear_401(monkeypatch):
     assert run({"legacy-key": e401, "integration": timeout}) is False      # onbereikbaar telt niet
     assert run({"legacy-key": e500}) is False
     assert run({}) is False
+
+
+@pytest.mark.parametrize("host", ["a?b", "a#b", "a/b", "a/api/auth/state?x", "127.0.0.1?x", "127.0.0.1:8080?x", "[::1]?x", "[::1]:80/x", "a b", "a@b"])
+def test_forged_host_header_does_not_bypass_login(live, monkeypatch, host):
+    """CVE-2026-48710: een vervalste Host-kop veranderde het pad waarop de inlogcontrole beslist, terwijl de route wel
+    gewoon werd uitgevoerd. Beide sloten apart: de kop wordt geweigerd, en ook zonder die controle blijft de inlog nodig."""
+    first_login(live)
+    c = TestClient(main.app)
+    for path in ("/api/auth/sessions", "/api/setup", "/api/snapshot"):
+        assert c.get(path, headers={"host": host}).status_code == 421, path
+    assert c.post("/api/mute", json={"key": "x", "hours": 1}, headers={"host": host}).status_code == 421
+    monkeypatch.setattr(main, "host_allowed", lambda h: True)
+    for path in ("/api/auth/sessions", "/api/setup", "/api/snapshot"):
+        assert c.get(path, headers={"host": host}).status_code == 401, path
+    assert c.post("/api/mute", json={"key": "x", "hours": 1}, headers={"host": host}).status_code == 401
+
+
+def test_normal_host_headers_still_work():
+    for host in ("192.168.1.5", "192.168.1.5:8080", "[::1]", "[fe80::1]:8080", "localhost:8133", "sonar", "sonar.local", "mijn_nas.lan:80", "Sonar.LAN."):
+        assert main.host_allowed(host), host
+    for host in ("", "evil.example.com", "sonar.local?x", "a:80/x"):
+        assert not main.host_allowed(host), host
